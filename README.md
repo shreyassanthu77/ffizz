@@ -155,6 +155,8 @@ Non-null pointers use `NonNull<T>`:
 
 C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
 
+Only `pub` root declarations are emitted. Inside structs, unions, packed structs, and enums, only fields and enum variants are read; other declarations are skipped. Any named type that is not declared in the same file is rejected rather than emitted as-is.
+
 ### File structs
 
 A Zig file with top-level fields is treated as a struct. Use `@This()` to name it:

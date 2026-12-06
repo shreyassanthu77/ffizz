@@ -72,11 +72,14 @@ pub fn parseNamed(
 
     for (ast.rootDecls()) |decl| {
         if (ast.fullContainerField(decl)) |cf| {
-            try file_fields.append(allocator, try parser.parseField(cf));
+            if (cf.comptime_token == null) {
+                try file_fields.append(allocator, try parser.parseField(cf));
+            }
             continue;
         }
 
         const vd = ast.fullVarDecl(decl) orelse continue;
+        if (vd.visib_token == null) continue;
         if (vd.ast.type_node != .none) continue;
         const init = vd.ast.init_node.unwrap() orelse continue;
         const name = plainIdent(ast.tokenSlice(vd.ast.mut_token + 1));
@@ -108,6 +111,7 @@ pub fn parseNamed(
 
     const owned = try decls.toOwnedSlice(allocator);
     try resolvePackedRecords(allocator, owned);
+    try validateTypes(allocator, owned);
     return .{ .decls = owned };
 }
 
@@ -131,6 +135,46 @@ fn declName(decl: ir.Decl) []const u8 {
         .opaque_ => |op| op.name,
     };
 }
+
+fn validateTypes(allocator: std.mem.Allocator, decls: []const ir.Decl) Error!void {
+    var table: std.StringHashMapUnmanaged(void) = .empty;
+    defer table.deinit(allocator);
+
+    for (decls) |decl| {
+        try table.put(allocator, declName(decl), {});
+    }
+
+    const validator: Validator = .{ .table = &table };
+    for (decls) |decl| {
+        switch (decl) {
+            .alias => |alias| try validator.validateType(alias.target),
+            .record => |record| for (record.fields) |field| {
+                try validator.validateType(field.ty);
+            },
+            .packed_record => |record| for (record.fields) |field| {
+                try validator.validateType(field.ty);
+            },
+            .enumeration, .opaque_ => {},
+        }
+    }
+}
+
+const Validator = struct {
+    table: *const std.StringHashMapUnmanaged(void),
+
+    fn validateType(self: Validator, ty: ir.Type) Error!void {
+        switch (ty) {
+            .named => |name| if (!self.table.contains(name)) return error.UnknownType,
+            .ptr => |ptr| try self.validateType(ptr.child.*),
+            .array => |array| try self.validateType(array.child.*),
+            .fn_ptr => |fn_ptr| {
+                for (fn_ptr.params) |param| try self.validateType(param);
+                if (fn_ptr.ret) |ret| try self.validateType(ret.*);
+            },
+            else => {},
+        }
+    }
+};
 
 const Parser = struct {
     allocator: std.mem.Allocator,
@@ -183,7 +227,8 @@ const Parser = struct {
         errdefer fields.deinit(self.allocator);
 
         for (cd.ast.members) |member| {
-            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            const cf = self.ast.fullContainerField(member) orelse continue;
+            if (cf.comptime_token != null) continue;
             try fields.append(self.allocator, try self.parseField(cf));
         }
 
@@ -225,7 +270,8 @@ const Parser = struct {
         errdefer fields.deinit(self.allocator);
 
         for (cd.ast.members) |member| {
-            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            const cf = self.ast.fullContainerField(member) orelse continue;
+            if (cf.comptime_token != null) continue;
             if (cf.ast.tuple_like) return error.TupleField;
             const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
             const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
@@ -260,7 +306,8 @@ const Parser = struct {
         var value: i128 = 0;
         var non_exhaustive = false;
         for (cd.ast.members) |member| {
-            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            const cf = self.ast.fullContainerField(member) orelse continue;
+            if (cf.comptime_token != null) continue;
             const variant_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
             if (std.mem.eql(u8, variant_name, "_")) {
                 non_exhaustive = true;
@@ -823,5 +870,106 @@ test "rejects file struct name conflict" {
     try std.testing.expectError(
         error.FileStructNameConflict,
         parseNamed(arena.allocator(), source, "widget"),
+    );
+}
+
+test "skips private root declarations" {
+    const source =
+        \\const std = @import("std");
+        \\
+        \\const hidden = extern struct {
+        \\    x: u8,
+        \\};
+        \\
+        \\pub const shown = extern struct {
+        \\    y: u8,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 1), module.decls.len);
+    try std.testing.expectEqualStrings("shown", module.decls[0].record.name);
+}
+
+test "skips declarations inside containers" {
+    const source =
+        \\pub const point = extern struct {
+        \\    x: i32,
+        \\
+        \\    pub fn origin() point {
+        \\        return .{ .x = 0 };
+        \\    }
+        \\};
+        \\
+        \\pub const flags = packed struct(u8) {
+        \\    a: bool,
+        \\    b: u7,
+        \\
+        \\    pub fn empty() flags {
+        \\        return .{ .a = false, .b = 0 };
+        \\    }
+        \\};
+        \\
+        \\pub const state = enum(u8) {
+        \\    off,
+        \\    on,
+        \\
+        \\    pub fn invert(s: state) state {
+        \\        return if (s == .off) .on else .off;
+        \\    }
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 3), module.decls.len);
+    try std.testing.expectEqual(@as(usize, 1), module.decls[0].record.fields.len);
+    try std.testing.expectEqual(@as(usize, 2), module.decls[1].packed_record.fields.len);
+    try std.testing.expectEqual(@as(usize, 2), module.decls[2].enumeration.variants.len);
+}
+
+test "rejects unknown types" {
+    const sources = [_][:0]const u8{
+        "pub const point = extern struct { x: missing };",
+        "pub const point = extern struct { next: ?*missing };",
+        "pub const ptr = *missing;",
+        "pub const Callback = ?*const fn (missing) callconv(.c) void;",
+    };
+
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+
+        try std.testing.expectError(
+            error.UnknownType,
+            parse(arena.allocator(), source),
+        );
+    }
+}
+
+test "rejects references to private declarations" {
+    const source =
+        \\const hidden = extern struct {
+        \\    x: u8,
+        \\};
+        \\
+        \\pub const shown = extern struct {
+        \\    h: hidden,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(
+        error.UnknownType,
+        parse(arena.allocator(), source),
     );
 }
