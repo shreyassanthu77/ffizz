@@ -245,12 +245,13 @@ const parse = @import("parse");
 const emit_rust = @import("emit_rust");
 const emit_c = @import("emit_c");
 
-var arena = std.heap.ArenaAllocator.init(gpa);
-defer arena.deinit();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
 
-const module = try parse.parse(arena.allocator(), source); // source: [:0]const u8
-const rust = try emit_rust.emit(arena.allocator(), module);
-const c = try emit_c.emit(arena.allocator(), module);
+    const module = try parse.parse(allocator, source); // source: [:0]const u8
+    const rust = try emit_rust.emit(allocator, module);
+    const c = try emit_c.emit(allocator, module);
+}
 ```
 
 The build exposes `ir`, `parse`, `emit_rust`, and `emit_c` modules, plus the `ffizz` module re-exporting them.

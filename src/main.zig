@@ -44,9 +44,7 @@ pub fn main(init: std.process.Init) !void {
     );
     defer gpa.free(source);
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+    const allocator = init.arena.allocator();
 
     const module = try ffizz.parse.parse(allocator, source);
 
