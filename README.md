@@ -54,7 +54,17 @@ zig build run -- types.zig > types.rs
 
 Not supported: slices (`[]T`), sentinel arrays, packed structs/bitfields, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
 
-`[*]T` and `[*c]T` both become Rust raw pointers (`*mut T` / `*const T`). Raw pointers are nullable in Rust, so `?*T` is also a raw pointer. Optional C function pointers become `Option<unsafe extern "C" fn(...)>`.
+Non-null pointers use `NonNull<T>`:
+
+| Zig | Rust |
+|---|---|
+| `*T` | `NonNull<T>` |
+| `[*]T` | `NonNull<T>` |
+| `?*T` | `Option<NonNull<T>>` |
+| `?[*]T` | `Option<NonNull<T>>` |
+| `[*c]T` | `Option<NonNull<T>>` |
+
+`NonNull<T>` does not encode `const`; both `*T` and `*const T` become `NonNull<T>`. Optional C function pointers become `Option<unsafe extern "C" fn(...)>`.
 
 ## Library
 
