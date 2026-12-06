@@ -1,14 +1,17 @@
 # ffizz
 
-Parse a small subset of Zig FFI type declarations into a type IR, then emit Rust.
+Parse a small subset of Zig FFI type declarations into a type IR, then emit Rust and C.
 
 ## Usage
 
 ```sh
 zig build run -- types.zig
+zig build run -- types.zig --rust types.rs --c types.h
 ```
 
-`types.zig` must only contain `pub const` type declarations:
+With no output flags, Rust is written to stdout. C output is C23.
+
+Input is a Zig file containing only `pub const` type declarations:
 
 ```zig
 pub const point = extern struct {
@@ -34,11 +37,51 @@ pub const BytePtr = [*c]u8;
 pub const Callback = ?*const fn (c_int) callconv(.c) void;
 ```
 
-Output:
+## Build integration
 
-```sh
-zig build run -- types.zig > types.rs
+`ffizz.init` resolves the dependency once with `dependencyFromBuildZig`, so the consumer does not call `b.dependency`. `gen` caches one run step per source: requesting `.rust` and `.c` for the same file runs the CLI once and emits both. Different source files get separate run steps.
+
+```zig
+// build.zig
+const ffizz = @import("ffizz");
+
+pub fn build(b: *std.Build) void {
+    const g = ffizz.init(b);
+
+    const rs = g.gen(b.path("src/types.zig"), .rust);
+    const h = g.gen(b.path("src/types.zig"), .c);
+
+    b.getInstallStep().dependOn(&b.addInstallFile(rs, "include/types.rs").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(h, "include/types.h").step);
+}
 ```
+
+`build.zig.zon` must declare the dependency:
+
+```zig
+.dependencies = .{
+    .ffizz = .{ .path = "../ffizz" },
+},
+```
+
+Or wire it manually:
+
+```zig
+const dep = b.dependency("ffizz", .{
+    .target = b.graph.host,
+    .optimize = .Debug,
+});
+const run = b.addRunArtifact(dep.artifact("ffizz"));
+run.addFileArg(b.path("src/types.zig"));
+run.addArg("--c");
+const header = run.addOutputFileArg2("types.h", .{});
+run.addArg("--rust");
+const rust = run.addOutputFileArg2("types.rs", .{});
+b.getInstallStep().dependOn(&b.addInstallFile(header, "include/types.h").step);
+b.getInstallStep().dependOn(&b.addInstallFile(rust, "include/types.rs").step);
+```
+
+See `examples/consumer` for a working build.
 
 ## Supported
 
@@ -72,15 +115,17 @@ Non-null pointers use `NonNull<T>`:
 const ir = @import("ir");
 const parse = @import("parse");
 const emit_rust = @import("emit_rust");
+const emit_c = @import("emit_c");
 
 var arena = std.heap.ArenaAllocator.init(gpa);
 defer arena.deinit();
 
 const module = try parse.parse(arena.allocator(), source);
 const rust = try emit_rust.emit(arena.allocator(), module);
+const c = try emit_c.emit(arena.allocator(), module);
 ```
 
-The build exposes `ir`, `parse`, and `emit_rust` modules, plus the `ffizz` module re-exporting them.
+The build exposes `ir`, `parse`, `emit_rust`, and `emit_c` modules, plus the `ffizz` module re-exporting them.
 
 ## Test
 

@@ -1,0 +1,10 @@
+.{
+    .name = .ffizz_consumer,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .ffizz = .{ .path = "../.." },
+    },
+    .paths = .{""},
+    .fingerprint = 0xfb3d978d029779da,
+}
