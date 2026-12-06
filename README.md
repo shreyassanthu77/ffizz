@@ -130,7 +130,7 @@ union value {
 ## Supported
 
 - `extern struct`, `extern union`
-- `packed struct` with integer, `bool`, and integer-backed enum fields
+- `packed struct` with integer, `bool`, integer-backed enum, and nested packed struct fields
 - `enum(c_int)`, `enum(u8)`, and other integer-backed enums
 - `opaque {}`
 - type aliases
@@ -230,11 +230,53 @@ struct flags {
 };
 ```
 
+Nested packed structs work in Rust:
+
+```zig
+pub const inner = packed struct(u8) {
+    a: bool,
+    b: u3,
+    c: u4,
+};
+
+pub const outer = packed struct(u32) {
+    x: u16,
+    inner: inner,
+    y: u8,
+};
+```
+
+```rust
+let outer = outer::new()
+    .with_x(0x1234)
+    .with_inner(inner::new().with_a(true).with_b(5).with_c(9))
+    .with_y(0xab);
+
+assert!(outer.inner().a());
+```
+
+In C, when the whole packed struct fills its backing integer with byte-aligned, naturally aligned, whole-byte fields, nested structs are embedded normally, so `outer.inner.a` works:
+
+```c
+struct outer {
+    union {
+        struct {
+            uint16_t x;
+            inner inner;
+            uint8_t y;
+        };
+        uint32_t _ffizz_bits;
+    };
+};
+```
+
+The anonymous union forces the alignment of the backing integer. Otherwise, C uses bitfields and flattens nested fields with a `_` prefix, e.g. `inner_a`, `inner_b`, `inner_c`; in that case the nested struct is not exposed as a single C field.
+
 The raw backing integer is exposed as the public `bits` field in Rust. Enum fields are emitted as their backing integer in C because bitfield base types are implementation-defined; the Rust accessors return the enum type.
 
-Zig defines packed struct bits from least significant to most significant, with the ABI of the backing integer. C bitfield order follows target endianness, so the generated header chooses the field order with `#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__` to match Zig on both little- and big-endian GCC/Clang targets.
+Zig defines packed struct bits from least significant to most significant, with the ABI of the backing integer. C field order follows target endianness, so the generated header chooses the field order with `#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__` to match Zig on both little- and big-endian GCC/Clang targets.
 
-Target-dependent field widths (`c_int`, `isize`, `usize`) and nested packed structs/unions are rejected.
+Target-dependent field widths (`c_int`, `isize`, `usize`) and packed unions are rejected.
 
 Not supported: slices (`[]T`), sentinel arrays, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
 

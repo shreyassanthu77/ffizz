@@ -162,6 +162,16 @@ fn writePackedGetter(
                 try w.writeAll(") }");
             }
         },
+        .packed_record => |nested| {
+            try writeIdent(w, nested.name);
+            try w.writeAll(" { bits: ");
+            try w.print(
+                "(((self.bits as u{d}) << {d}) >> {d}) as ",
+                .{ storage_bits, left, right },
+            );
+            try writeRustInt(w, nested.backing.bits, nested.backing.signed);
+            try w.writeAll(" }");
+        },
         .unresolved => return error.UnresolvedPackedField,
     }
 
@@ -191,17 +201,17 @@ fn writePackedSetter(
         mask,
         off,
     });
-    try w.print(
-        "        self.bits = ((self.bits as u{d} & !mask) | (((value as u{d}) & 0x{x}) << {d})) as {s}{d};\n",
-        .{
-            storage_bits,
-            storage_bits,
-            mask,
-            off,
-            if (record.backing.signed) "i" else "u",
-            storage_bits,
-        },
-    );
+    try w.print("        self.bits = ((self.bits as u{d} & !mask) | (((", .{storage_bits});
+    switch (field.kind) {
+        .packed_record => try w.print("value.bits as u{d}", .{storage_bits}),
+        else => try w.print("value as u{d}", .{storage_bits}),
+    }
+    try w.print(") & 0x{x}) << {d})) as {s}{d};\n", .{
+        mask,
+        off,
+        if (record.backing.signed) "i" else "u",
+        storage_bits,
+    });
     try w.writeAll("    }\n");
 }
 
@@ -250,6 +260,7 @@ fn writePackedFieldType(w: *std.Io.Writer, field: ir.PackedField) !void {
         .int => |int| try writeRustInt(w, field.bit_width, int.signed),
         .boolean => try w.writeAll("bool"),
         .enumeration => try writeType(w, field.ty),
+        .packed_record => try writeType(w, field.ty),
         .unresolved => return error.UnresolvedPackedField,
     }
 }
@@ -472,4 +483,32 @@ test "emits repr(C) rust" {
     try std.testing.expect(std.mem.indexOf(u8, rust, "core::mem::transmute") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get_bits(&self) -> bool") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get_new(&self) -> u8") != null);
+}
+
+test "emits nested packed struct accessors" {
+    const parse = @import("parse");
+    const source =
+        \\pub const inner = packed struct(u8) {
+        \\    a: bool,
+        \\    b: u3,
+        \\    c: u4,
+        \\};
+        \\pub const outer = packed struct(u16) {
+        \\    x: u8,
+        \\    inner: inner,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    const rust = try emit(allocator, module);
+
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn inner(&self) -> inner") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn set_inner(&mut self, value: inner)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn with_inner(mut self, value: inner) -> Self") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "inner { bits:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "value.bits as u16") != null);
 }

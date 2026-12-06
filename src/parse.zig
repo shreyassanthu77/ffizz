@@ -32,6 +32,7 @@ pub const Error = error{
     PackedFieldTooLarge,
     PackedFieldZeroWidth,
     PackedRecordEmpty,
+    PackedRecordCycle,
     PackedTargetDependent,
     UnknownType,
     UnsupportedPackedField,
@@ -393,9 +394,17 @@ fn resolvePackedRecords(allocator: std.mem.Allocator, decls: []ir.Decl) Error!vo
         try table.put(allocator, name, index);
     }
 
+    var resolved: std.StringHashMapUnmanaged(void) = .empty;
+    defer resolved.deinit(allocator);
+    var resolving: std.StringHashMapUnmanaged(void) = .empty;
+    defer resolving.deinit(allocator);
+
     const resolver: Resolver = .{
+        .allocator = allocator,
         .decls = decls,
         .table = &table,
+        .resolved = &resolved,
+        .resolving = &resolving,
     };
 
     for (decls) |*decl| {
@@ -406,10 +415,19 @@ fn resolvePackedRecords(allocator: std.mem.Allocator, decls: []ir.Decl) Error!vo
 }
 
 const Resolver = struct {
+    allocator: std.mem.Allocator,
     decls: []ir.Decl,
     table: *const std.StringHashMapUnmanaged(usize),
+    resolved: *std.StringHashMapUnmanaged(void),
+    resolving: *std.StringHashMapUnmanaged(void),
 
     fn resolvePackedRecord(self: Resolver, record: *ir.PackedRecord) Error!void {
+        if (self.resolved.contains(record.name)) return;
+        if (self.resolving.contains(record.name)) return error.PackedRecordCycle;
+
+        try self.resolving.put(self.allocator, record.name, {});
+        defer _ = self.resolving.remove(record.name);
+
         var total: u16 = 0;
 
         for (record.fields) |*field| {
@@ -418,6 +436,7 @@ const Resolver = struct {
                 .int => |int| int.bits,
                 .boolean => 1,
                 .enumeration => |enumeration| enumeration.backing.bits,
+                .packed_record => |nested| nested.bit_size,
                 .unresolved => unreachable,
             };
             if (width == 0) return error.PackedFieldZeroWidth;
@@ -445,6 +464,7 @@ const Resolver = struct {
 
         record.backing = backing;
         record.bit_size = total;
+        try self.resolved.put(self.allocator, record.name, {});
     }
 
     fn resolveKind(self: Resolver, ty: ir.Type) Error!ir.PackedFieldKind {
@@ -473,7 +493,17 @@ const Resolver = struct {
                             .non_exhaustive = enumeration.non_exhaustive,
                         } };
                     },
-                    .packed_record, .record, .opaque_ => return error.UnsupportedPackedField,
+                    .packed_record => {
+                        const nested = &self.decls[index].packed_record;
+                        try self.resolvePackedRecord(nested);
+                        return .{ .packed_record = .{
+                            .name = name,
+                            .backing = nested.backing,
+                            .bit_size = nested.bit_size,
+                            .record = nested,
+                        } };
+                    },
+                    .record, .opaque_ => return error.UnsupportedPackedField,
                 };
             },
             else => return error.UnsupportedPackedField,
@@ -606,6 +636,57 @@ test "rejects mismatched packed backing" {
 
     try std.testing.expectError(
         error.PackedBackingMismatch,
+        parse(arena.allocator(), source),
+    );
+}
+
+test "parses nested packed structs" {
+    const source =
+        \\pub const inner = packed struct(u8) {
+        \\    a: bool,
+        \\    b: u3,
+        \\    c: u4,
+        \\};
+        \\pub const outer = packed struct(u16) {
+        \\    x: u8,
+        \\    inner: inner,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 2), module.decls.len);
+
+    const outer = module.decls[1].packed_record;
+    try std.testing.expectEqual(@as(u16, 16), outer.bit_size);
+    try std.testing.expectEqual(@as(usize, 2), outer.fields.len);
+    try std.testing.expectEqual(@as(u16, 8), outer.fields[1].bit_offset);
+    try std.testing.expectEqual(@as(u16, 8), outer.fields[1].bit_width);
+
+    const nested = outer.fields[1].kind.packed_record;
+    try std.testing.expectEqualStrings("inner", nested.name);
+    try std.testing.expectEqual(@as(u16, 8), nested.bit_size);
+    try std.testing.expect(nested.record == &module.decls[0].packed_record);
+}
+
+test "rejects recursive packed structs" {
+    const source =
+        \\pub const a = packed struct(u8) {
+        \\    b: b,
+        \\};
+        \\pub const b = packed struct(u8) {
+        \\    a: a,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(
+        error.PackedRecordCycle,
         parse(arena.allocator(), source),
     );
 }

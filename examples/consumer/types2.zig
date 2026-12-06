@@ -14,3 +14,9 @@ pub const permissions = packed struct(u8) {
     execute: bool,
     reserved: u5 = 0,
 };
+
+pub const entry = packed struct(u32) {
+    id: u16,
+    permissions: permissions,
+    reserved: u8 = 0,
+};

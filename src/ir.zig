@@ -54,11 +54,19 @@ pub const PackedFieldKind = union(enum) {
     int: Int,
     boolean,
     enumeration: PackedEnum,
+    packed_record: PackedNested,
 };
 
 pub const PackedEnum = struct {
     backing: Int,
     non_exhaustive: bool,
+};
+
+pub const PackedNested = struct {
+    name: []const u8,
+    backing: Int,
+    bit_size: u16,
+    record: *const PackedRecord,
 };
 
 pub const Enumeration = struct {
