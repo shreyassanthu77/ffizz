@@ -130,6 +130,7 @@ union value {
 ## Supported
 
 - `extern struct`, `extern union`
+- `packed struct` with integer, `bool`, and integer-backed enum fields
 - `enum(c_int)`, `enum(u8)`, and other integer-backed enums
 - `opaque {}`
 - type aliases
@@ -153,7 +154,89 @@ Non-null pointers use `NonNull<T>`:
 
 C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
 
-Not supported: slices (`[]T`), sentinel arrays, packed structs/bitfields, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
+### Packed structs
+
+```zig
+pub const flags = packed struct(u8) {
+    enabled: bool,
+    mode: u3,
+    level: i4,
+};
+```
+
+Rust gets a backing integer, field accessors, and a builder-style `with_*` API:
+
+```rust
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct flags {
+    pub bits: u8,
+}
+
+impl flags {
+    pub const fn new() -> Self { /* ... */ }
+    pub const fn from_bits(bits: u8) -> Self { /* ... */ }
+    pub const fn into_bits(self) -> u8 { /* ... */ }
+
+    #[inline]
+    pub const fn enabled(&self) -> bool { /* ... */ }
+
+    #[inline]
+    pub const fn set_enabled(&mut self, value: bool) { /* ... */ }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_enabled(mut self, value: bool) -> Self { /* ... */ }
+
+    #[inline]
+    pub const fn mode(&self) -> u8 { /* ... */ }
+
+    #[inline]
+    pub const fn set_mode(&mut self, value: u8) { /* ... */ }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_mode(mut self, value: u8) -> Self { /* ... */ }
+
+    #[inline]
+    pub const fn level(&self) -> i8 { /* ... */ }
+
+    #[inline]
+    pub const fn set_level(&mut self, value: i8) { /* ... */ }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_level(mut self, value: i8) -> Self { /* ... */ }
+}
+```
+
+```rust
+let flags = flags::new()
+    .with_enabled(true)
+    .with_mode(5)
+    .with_level(-2);
+
+assert!(flags.enabled());
+flags.set_mode(2);
+```
+
+C gets bitfields whose storage type matches the packed struct's backing integer:
+
+```c
+struct flags {
+    uint8_t enabled : 1;
+    uint8_t mode : 3;
+    int8_t level : 4;
+};
+```
+
+The raw backing integer is exposed as the public `bits` field in Rust. Enum fields are emitted as their backing integer in C because bitfield base types are implementation-defined; the Rust accessors return the enum type.
+
+Zig defines packed struct bits from least significant to most significant, with the ABI of the backing integer. C bitfield order follows target endianness, so the generated header chooses the field order with `#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__` to match Zig on both little- and big-endian GCC/Clang targets.
+
+Target-dependent field widths (`c_int`, `isize`, `usize`) and nested packed structs/unions are rejected.
+
+Not supported: slices (`[]T`), sentinel arrays, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
 
 ## Library
 

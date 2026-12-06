@@ -7,3 +7,10 @@ pub const status = enum(c_uint) {
     ok,
     failed,
 };
+
+pub const permissions = packed struct(u8) {
+    read: bool,
+    write: bool,
+    execute: bool,
+    reserved: u5 = 0,
+};

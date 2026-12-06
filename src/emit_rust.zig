@@ -51,6 +51,9 @@ fn writeDecl(w: *std.Io.Writer, decl: ir.Decl) !void {
             }
             try w.writeAll("}\n\n");
         },
+        .packed_record => |record| {
+            try writePacked(w, record);
+        },
         .enumeration => |enumeration| {
             try writeEnum(w, enumeration);
         },
@@ -60,6 +63,208 @@ fn writeDecl(w: *std.Io.Writer, decl: ir.Decl) !void {
             try w.writeAll(" {\n    _private: [u8; 0],\n}\n\n");
         },
     }
+}
+
+fn writePacked(w: *std.Io.Writer, record: ir.PackedRecord) !void {
+    const storage_bits = storageBits(record.backing.bits);
+    const storage_signed = record.backing.signed;
+    const storage_type = if (storage_signed) "i" else "u";
+    const bare = useBareGetters(record);
+
+    try w.writeAll("#[repr(C)]\n#[derive(Copy, Clone, Default)]\npub struct ");
+    try writeIdent(w, record.name);
+    try w.print(" {{\n    pub bits: {s}{d},\n}}\n\n", .{
+        storage_type,
+        storage_bits,
+    });
+
+    try w.writeAll("impl ");
+    try writeIdent(w, record.name);
+    try w.writeAll(" {\n");
+    try w.writeAll("    pub const fn new() -> Self {\n        Self { bits: 0 }\n    }\n\n");
+    try w.writeAll("    pub const fn from_bits(bits: ");
+    try w.print("{s}{d}", .{ storage_type, storage_bits });
+    try w.writeAll(") -> Self {\n        Self { bits }\n    }\n\n");
+    try w.writeAll("    pub const fn into_bits(self) -> ");
+    try w.print("{s}{d}", .{ storage_type, storage_bits });
+    try w.writeAll(" {\n        self.bits\n    }\n");
+
+    for (record.fields) |field| {
+        try writePackedGetter(w, record, field, bare);
+        try writePackedSetter(w, record, field);
+        try writePackedBuilder(w, field);
+    }
+    try w.writeAll("}\n\n");
+}
+
+fn writePackedGetter(
+    w: *std.Io.Writer,
+    record: ir.PackedRecord,
+    field: ir.PackedField,
+    bare: bool,
+) !void {
+    const storage_bits = storageBits(record.backing.bits);
+    const off = field.bit_offset;
+    const width = field.bit_width;
+    const left = storage_bits - off - width;
+    const right = storage_bits - width;
+
+    try w.writeAll("\n    #[inline]\n    pub const fn ");
+    if (bare) {
+        try writeIdent(w, field.name);
+    } else {
+        try w.writeAll("get_");
+        try w.writeAll(field.name);
+    }
+    try w.writeAll("(&self) -> ");
+    try writePackedFieldType(w, field);
+    try w.writeAll(" {\n        ");
+
+    switch (field.kind) {
+        .int => |int| {
+            if (int.signed) {
+                try w.print(
+                    "((((self.bits as u{d}) << {d}) as i{d}) >> {d}) as ",
+                    .{ storage_bits, left, storage_bits, right },
+                );
+            } else {
+                try w.print(
+                    "(((self.bits as u{d}) << {d}) >> {d}) as ",
+                    .{ storage_bits, left, right },
+                );
+            }
+            try writeRustInt(w, width, int.signed);
+        },
+        .boolean => {
+            try w.print(
+                "(((self.bits as u{d}) >> {d}) & 1) != 0",
+                .{ storage_bits, off },
+            );
+        },
+        .enumeration => |enumeration| {
+            if (enumeration.non_exhaustive) {
+                try w.print(
+                    "(((self.bits as u{d}) << {d}) >> {d}) as ",
+                    .{ storage_bits, left, right },
+                );
+                try writePackedFieldType(w, field);
+            } else {
+                try w.writeAll("unsafe { core::mem::transmute(");
+                try w.print(
+                    "(((self.bits as u{d}) << {d}) >> {d}) as ",
+                    .{ storage_bits, left, right },
+                );
+                try writeRustInt(
+                    w,
+                    enumeration.backing.bits,
+                    enumeration.backing.signed,
+                );
+                try w.writeAll(") }");
+            }
+        },
+        .unresolved => return error.UnresolvedPackedField,
+    }
+
+    try w.writeAll("\n    }\n");
+}
+
+fn writePackedSetter(
+    w: *std.Io.Writer,
+    record: ir.PackedRecord,
+    field: ir.PackedField,
+) !void {
+    const storage_bits = storageBits(record.backing.bits);
+    const off = field.bit_offset;
+    const width = field.bit_width;
+    const mask: u128 = if (width == 128)
+        std.math.maxInt(u128)
+    else
+        (@as(u128, 1) << @intCast(width)) - 1;
+
+    try w.writeAll("\n    #[inline]\n    pub const fn set_");
+    try w.writeAll(field.name);
+    try w.writeAll("(&mut self, value: ");
+    try writePackedFieldType(w, field);
+    try w.writeAll(") {\n");
+    try w.print("        let mask: u{d} = 0x{x} << {d};\n", .{
+        storage_bits,
+        mask,
+        off,
+    });
+    try w.print(
+        "        self.bits = ((self.bits as u{d} & !mask) | (((value as u{d}) & 0x{x}) << {d})) as {s}{d};\n",
+        .{
+            storage_bits,
+            storage_bits,
+            mask,
+            off,
+            if (record.backing.signed) "i" else "u",
+            storage_bits,
+        },
+    );
+    try w.writeAll("    }\n");
+}
+
+fn writePackedBuilder(w: *std.Io.Writer, field: ir.PackedField) !void {
+    try w.writeAll("\n    #[must_use]\n    #[inline]\n    pub const fn with_");
+    try w.writeAll(field.name);
+    try w.writeAll("(mut self, value: ");
+    try writePackedFieldType(w, field);
+    try w.writeAll(") -> Self {\n        self.set_");
+    try w.writeAll(field.name);
+    try w.writeAll("(value);\n        self\n    }\n");
+}
+
+fn useBareGetters(record: ir.PackedRecord) bool {
+    for (record.fields) |field| {
+        if (isRustKeyword(field.name) or
+            std.mem.eql(u8, field.name, "new") or
+            std.mem.eql(u8, field.name, "from_bits") or
+            std.mem.eql(u8, field.name, "into_bits") or
+            std.mem.eql(u8, field.name, "bits") or
+            std.mem.eql(u8, field.name, "default"))
+        {
+            return false;
+        }
+
+        for (record.fields) |other| {
+            if (std.mem.eql(u8, other.name, field.name)) continue;
+            if (hasPrefixedName(field.name, "set_", other.name) or
+                hasPrefixedName(field.name, "with_", other.name))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn hasPrefixedName(name: []const u8, prefix: []const u8, rest: []const u8) bool {
+    return name.len == prefix.len + rest.len and
+        std.mem.startsWith(u8, name, prefix) and
+        std.mem.eql(u8, name[prefix.len..], rest);
+}
+
+fn writePackedFieldType(w: *std.Io.Writer, field: ir.PackedField) !void {
+    switch (field.kind) {
+        .int => |int| try writeRustInt(w, field.bit_width, int.signed),
+        .boolean => try w.writeAll("bool"),
+        .enumeration => try writeType(w, field.ty),
+        .unresolved => return error.UnresolvedPackedField,
+    }
+}
+
+fn writeRustInt(w: *std.Io.Writer, bits: u16, signed: bool) !void {
+    if (bits > 128) return error.UnsupportedType;
+    try w.print("{s}{d}", .{ if (signed) "i" else "u", storageBits(bits) });
+}
+
+fn storageBits(bits: u16) u16 {
+    if (bits <= 8) return 8;
+    if (bits <= 16) return 16;
+    if (bits <= 32) return 32;
+    if (bits <= 64) return 64;
+    return 128;
 }
 
 fn writeEnum(w: *std.Io.Writer, enumeration: ir.Enumeration) !void {
@@ -104,7 +309,7 @@ fn writeRepr(w: *std.Io.Writer, ty: ir.Type) !void {
             if (int.bits == 0) {
                 try w.writeAll(if (int.signed) "isize" else "usize");
             } else {
-                try w.print("{s}{d}", .{ if (int.signed) "i" else "u", int.bits });
+                try writeRustInt(w, int.bits, int.signed);
             }
         },
         else => return error.EnumBackingMustBeInt,
@@ -117,7 +322,7 @@ fn writeType(w: *std.Io.Writer, ty: ir.Type) !void {
             if (int.bits == 0) {
                 try w.writeAll(if (int.signed) "isize" else "usize");
             } else {
-                try w.print("{s}{d}", .{ if (int.signed) "i" else "u", int.bits });
+                try writeRustInt(w, int.bits, int.signed);
             }
         },
         .float => |float| switch (float.bits) {
@@ -199,6 +404,7 @@ fn isRustKeyword(name: []const u8) bool {
         .{ "final", {} },    .{ "macro", {} },  .{ "override", {} },
         .{ "priv", {} },     .{ "typeof", {} }, .{ "unsized", {} },
         .{ "virtual", {} },  .{ "yield", {} },  .{ "try", {} },
+        .{ "union", {} },    .{ "gen", {} },
     });
     return keywords.has(name);
 }
@@ -218,6 +424,24 @@ test "emits repr(C) rust" {
         \\pub const color = enum(c_int) { red, green = 5, blue };
         \\pub const value = extern union { i: c_int, f: f32 };
         \\pub const Handle = opaque {};
+        \\
+        \\pub const flags = packed struct(u8) {
+        \\    enabled: bool,
+        \\    mode: u3,
+        \\    level: i4,
+        \\};
+        \\
+        \\pub const state = enum(u8) { off, on, automatic };
+        \\pub const with_enum = packed struct(u16) {
+        \\    s: state,
+        \\    x: u8,
+        \\};
+        \\
+        \\pub const weird = packed struct(u8) {
+        \\    bits: bool,
+        \\    new: u1,
+        \\    rest: u6,
+        \\};
     ;
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -236,4 +460,16 @@ test "emits repr(C) rust" {
     try std.testing.expect(std.mem.indexOf(u8, rust, "green = 5") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub union value") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub struct Handle") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub struct flags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub bits: u8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "#[derive(Copy, Clone, Default)]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn new() -> Self") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn from_bits(bits: u8) -> Self") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn into_bits(self) -> u8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn enabled(&self) -> bool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn set_level(&mut self, value: i8)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn with_level(mut self, value: i8) -> Self") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "core::mem::transmute") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get_bits(&self) -> bool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get_new(&self) -> u8") != null);
 }

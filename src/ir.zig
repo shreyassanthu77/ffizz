@@ -7,6 +7,7 @@ pub const Module = struct {
 pub const Decl = union(enum) {
     alias: Alias,
     record: Record,
+    packed_record: PackedRecord,
     enumeration: Enumeration,
     opaque_: Opaque,
 };
@@ -30,6 +31,34 @@ pub const RecordKind = enum {
 pub const Field = struct {
     name: []const u8,
     ty: Type,
+};
+
+pub const PackedRecord = struct {
+    name: []const u8,
+    explicit_backing: ?Type,
+    fields: []PackedField,
+    backing: Int = .{ .bits = 0, .signed = false },
+    bit_size: u16 = 0,
+};
+
+pub const PackedField = struct {
+    name: []const u8,
+    ty: Type,
+    kind: PackedFieldKind = .unresolved,
+    bit_offset: u16 = 0,
+    bit_width: u16 = 0,
+};
+
+pub const PackedFieldKind = union(enum) {
+    unresolved,
+    int: Int,
+    boolean,
+    enumeration: PackedEnum,
+};
+
+pub const PackedEnum = struct {
+    backing: Int,
+    non_exhaustive: bool,
 };
 
 pub const Enumeration = struct {

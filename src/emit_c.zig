@@ -30,6 +30,11 @@ pub fn write(w: *std.Io.Writer, module: ir.Module) !void {
     try w.writeAll("\n");
 
     for (module.decls) |decl| {
+        if (decl == .packed_record) try writePacked(w, decl.packed_record);
+    }
+    try w.writeAll("\n");
+
+    for (module.decls) |decl| {
         switch (decl) {
             .record => |record| try writeRecord(w, record),
             .enumeration => |enumeration| try writeEnum(w, enumeration),
@@ -52,6 +57,9 @@ fn writeForward(w: *std.Io.Writer, decl: ir.Decl) !void {
             try writeCType(w, enumeration.backing);
             try w.print(";\ntypedef enum {s} {s};\n", .{ enumeration.name, enumeration.name });
         },
+        .packed_record => |record| {
+            try w.print("typedef struct {s} {s};\n", .{ record.name, record.name });
+        },
         .opaque_ => |op| {
             try w.print("typedef struct {s} {s};\n", .{ op.name, op.name });
         },
@@ -63,6 +71,68 @@ fn writeAlias(w: *std.Io.Writer, alias: ir.Alias) !void {
     try w.writeAll("typedef ");
     try writeCDecl(w, alias.target, alias.name);
     try w.writeAll(";\n");
+}
+
+fn writePacked(w: *std.Io.Writer, record: ir.PackedRecord) !void {
+    const storage_bits = storageBits(record.backing.bits);
+    const padding = storage_bits - record.bit_size;
+
+    try w.writeAll(
+        "#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__\n",
+    );
+    try w.print("struct {s} {{\n", .{record.name});
+    if (padding != 0) {
+        try w.writeAll("    ");
+        try writeCStorage(w, storage_bits, false);
+        try w.print(" : {d};\n", .{padding});
+    }
+    var index = record.fields.len;
+    while (index > 0) {
+        index -= 1;
+        try writePackedField(w, storage_bits, record.fields[index]);
+    }
+    try w.writeAll("};\n#else\n");
+    try w.print("struct {s} {{\n", .{record.name});
+    for (record.fields) |field| {
+        try writePackedField(w, storage_bits, field);
+    }
+    try w.writeAll("};\n#endif\n");
+    try w.print(
+        "_Static_assert(sizeof(struct {s}) == {d}, \"{s} size\");\n",
+        .{ record.name, storage_bits / 8, record.name },
+    );
+    try w.print(
+        "_Static_assert(_Alignof(struct {s}) == {d}, \"{s} alignment\");\n\n",
+        .{ record.name, storage_bits / 8, record.name },
+    );
+}
+
+fn writePackedField(
+    w: *std.Io.Writer,
+    storage_bits: u16,
+    field: ir.PackedField,
+) !void {
+    const signed = switch (field.kind) {
+        .int => |int| int.signed,
+        .boolean => false,
+        .enumeration => |enumeration| enumeration.backing.signed,
+        .unresolved => return error.UnresolvedPackedField,
+    };
+
+    try w.writeAll("    ");
+    try writeCStorage(w, storage_bits, signed);
+    try w.print(" {s} : {d};\n", .{ field.name, field.bit_width });
+}
+
+fn writeCStorage(w: *std.Io.Writer, bits: u16, signed: bool) !void {
+    switch (bits) {
+        8 => try w.writeAll(if (signed) "int8_t" else "uint8_t"),
+        16 => try w.writeAll(if (signed) "int16_t" else "uint16_t"),
+        32 => try w.writeAll(if (signed) "int32_t" else "uint32_t"),
+        64 => try w.writeAll(if (signed) "int64_t" else "uint64_t"),
+        128 => try w.writeAll(if (signed) "__int128" else "unsigned __int128"),
+        else => return error.UnsupportedPackedStorage,
+    }
 }
 
 fn writeRecord(w: *std.Io.Writer, record: ir.Record) !void {
@@ -134,10 +204,9 @@ fn writeCType(w: *std.Io.Writer, ty: ir.Type) anyerror!void {
         .int => |int| {
             if (int.bits == 0) {
                 try w.writeAll(if (int.signed) "intptr_t" else "uintptr_t");
-            } else if (int.bits == 128) {
-                try w.writeAll(if (int.signed) "__int128" else "unsigned __int128");
             } else {
-                try w.print("{s}int{d}_t", .{ if (int.signed) "" else "u", int.bits });
+                if (int.bits > 128) return error.UnsupportedType;
+                try writeCStorage(w, storageBits(int.bits), int.signed);
             }
         },
         .float => |float| switch (float.bits) {
@@ -181,6 +250,14 @@ fn writeCType(w: *std.Io.Writer, ty: ir.Type) anyerror!void {
     }
 }
 
+fn storageBits(bits: u16) u16 {
+    if (bits <= 8) return 8;
+    if (bits <= 16) return 16;
+    if (bits <= 32) return 32;
+    if (bits <= 64) return 64;
+    return 128;
+}
+
 fn writeCParam(w: *std.Io.Writer, ty: ir.Type) anyerror!void {
     switch (ty) {
         .array => |array| {
@@ -206,6 +283,20 @@ test "emits C" {
         \\pub const value = extern union { i: c_int, f: f32 };
         \\pub const Handle = opaque {};
         \\pub const Callback = ?*const fn (c_int) callconv(.c) void;
+        \\
+        \\pub const flags = packed struct(u8) {
+        \\    enabled: bool,
+        \\    mode: u3,
+        \\    level: i4,
+        \\};
+        \\
+        \\pub const mixed = packed struct(u24) {
+        \\    a: u3,
+        \\    b: i5,
+        \\    c: bool,
+        \\    d: u2,
+        \\    e: u13,
+        \\};
     ;
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -222,4 +313,12 @@ test "emits C" {
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef union value") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef struct Handle Handle;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "void (*Callback)(int);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "typedef struct flags flags;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "uint8_t enabled : 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "int8_t level : 4;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "uint32_t : 8;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "int32_t b : 5;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "__ORDER_BIG_ENDIAN__") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(struct flags) == 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(struct mixed) == 4") != null);
 }

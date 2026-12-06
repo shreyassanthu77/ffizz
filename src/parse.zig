@@ -27,6 +27,14 @@ pub const Error = error{
     InvalidArrayLength,
     InvalidFieldType,
     EnumBackingUnsupported,
+    PackedBackingMustBeInt,
+    PackedBackingMismatch,
+    PackedFieldTooLarge,
+    PackedFieldZeroWidth,
+    PackedRecordEmpty,
+    PackedTargetDependent,
+    UnknownType,
+    UnsupportedPackedField,
 };
 
 pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!ir.Module {
@@ -52,7 +60,9 @@ pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!ir.Module
         try decls.append(allocator, try parser.parseDecl(name, init));
     }
 
-    return .{ .decls = try decls.toOwnedSlice(allocator) };
+    const owned = try decls.toOwnedSlice(allocator);
+    try resolvePackedRecords(allocator, owned);
+    return .{ .decls = owned };
 }
 
 const Parser = struct {
@@ -70,6 +80,13 @@ const Parser = struct {
         };
 
         const kind = self.ast.tokenSlice(cd.ast.main_token);
+        const layout = if (cd.layout_token) |t| self.ast.tokenSlice(t) else "";
+        if (std.mem.eql(u8, layout, "packed")) {
+            if (std.mem.eql(u8, kind, "struct")) {
+                return self.parsePackedRecord(name, cd);
+            }
+            return error.UnsupportedContainer;
+        }
         if (std.mem.eql(u8, kind, "struct")) {
             return self.parseRecord(name, cd, .struct_);
         }
@@ -117,6 +134,37 @@ const Parser = struct {
         return .{ .record = .{
             .name = try self.dupe(name),
             .kind = kind,
+            .fields = try fields.toOwnedSlice(self.allocator),
+        } };
+    }
+
+    fn parsePackedRecord(
+        self: Parser,
+        name: []const u8,
+        cd: Ast.full.ContainerDecl,
+    ) Error!ir.Decl {
+        const explicit_backing = if (cd.ast.arg.unwrap()) |arg|
+            try self.parseType(arg)
+        else
+            null;
+
+        var fields: std.ArrayList(ir.PackedField) = .empty;
+        errdefer fields.deinit(self.allocator);
+
+        for (cd.ast.members) |member| {
+            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            if (cf.ast.tuple_like) return error.TupleField;
+            const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
+            const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
+            try fields.append(self.allocator, .{
+                .name = try self.dupe(field_name),
+                .ty = try self.parseType(type_node),
+            });
+        }
+
+        return .{ .packed_record = .{
+            .name = try self.dupe(name),
+            .explicit_backing = explicit_backing,
             .fields = try fields.toOwnedSlice(self.allocator),
         } };
     }
@@ -253,6 +301,13 @@ const Parser = struct {
             if (std.mem.eql(u8, name, entry[0])) return entry[1];
         }
 
+        if (name.len >= 2 and (name[0] == 'u' or name[0] == 'i')) {
+            if (std.fmt.parseInt(u16, name[1..], 10) catch null) |bits| {
+                if (bits == 0) return error.UnsupportedType;
+                return .{ .int = .{ .bits = bits, .signed = name[0] == 'i' } };
+            }
+        }
+
         if (std.mem.eql(u8, name, "noreturn") or
             std.mem.eql(u8, name, "anytype") or
             std.mem.eql(u8, name, "comptime_int") or
@@ -323,6 +378,109 @@ const Parser = struct {
     }
 };
 
+fn resolvePackedRecords(allocator: std.mem.Allocator, decls: []ir.Decl) Error!void {
+    var table: std.StringHashMapUnmanaged(usize) = .empty;
+    defer table.deinit(allocator);
+
+    for (decls, 0..) |decl, index| {
+        const name = switch (decl) {
+            .alias => |alias| alias.name,
+            .enumeration => |enumeration| enumeration.name,
+            .packed_record => |record| record.name,
+            .record => |record| record.name,
+            .opaque_ => |op| op.name,
+        };
+        try table.put(allocator, name, index);
+    }
+
+    const resolver: Resolver = .{
+        .decls = decls,
+        .table = &table,
+    };
+
+    for (decls) |*decl| {
+        if (decl.* == .packed_record) {
+            try resolver.resolvePackedRecord(&decl.packed_record);
+        }
+    }
+}
+
+const Resolver = struct {
+    decls: []ir.Decl,
+    table: *const std.StringHashMapUnmanaged(usize),
+
+    fn resolvePackedRecord(self: Resolver, record: *ir.PackedRecord) Error!void {
+        var total: u16 = 0;
+
+        for (record.fields) |*field| {
+            const kind = try self.resolveKind(field.ty);
+            const width: u16 = switch (kind) {
+                .int => |int| int.bits,
+                .boolean => 1,
+                .enumeration => |enumeration| enumeration.backing.bits,
+                .unresolved => unreachable,
+            };
+            if (width == 0) return error.PackedFieldZeroWidth;
+
+            field.kind = kind;
+            field.bit_offset = total;
+            field.bit_width = width;
+
+            total = std.math.add(u16, total, width) catch
+                return error.PackedFieldTooLarge;
+            if (total > 128) return error.PackedFieldTooLarge;
+        }
+
+        if (total == 0) return error.PackedRecordEmpty;
+
+        const backing: ir.Int = if (record.explicit_backing) |explicit| blk: {
+            const kind = try self.resolveKind(explicit);
+            const int = switch (kind) {
+                .int => |int| int,
+                else => return error.PackedBackingMustBeInt,
+            };
+            if (int.bits != total) return error.PackedBackingMismatch;
+            break :blk int;
+        } else .{ .bits = total, .signed = false };
+
+        record.backing = backing;
+        record.bit_size = total;
+    }
+
+    fn resolveKind(self: Resolver, ty: ir.Type) Error!ir.PackedFieldKind {
+        switch (ty) {
+            .int => |int| {
+                if (int.bits == 0) return error.PackedTargetDependent;
+                if (int.bits > 128) return error.PackedFieldTooLarge;
+                return .{ .int = int };
+            },
+            .boolean => return .boolean,
+            .c_int => return error.PackedTargetDependent,
+            .named => |name| {
+                const index = self.table.get(name) orelse return error.UnknownType;
+                return switch (self.decls[index]) {
+                    .alias => |alias| self.resolveKind(alias.target),
+                    .enumeration => |enumeration| blk: {
+                        const backing = switch (enumeration.backing) {
+                            .int => |int| int,
+                            .c_int => return error.PackedTargetDependent,
+                            else => return error.EnumBackingMustBeInt,
+                        };
+                        if (backing.bits == 0) return error.PackedTargetDependent;
+                        if (backing.bits > 128) return error.PackedFieldTooLarge;
+                        break :blk .{ .enumeration = .{
+                            .backing = backing,
+                            .non_exhaustive = enumeration.non_exhaustive,
+                        } };
+                    },
+                    .packed_record, .record, .opaque_ => return error.UnsupportedPackedField,
+                };
+            },
+            else => return error.UnsupportedPackedField,
+        }
+    }
+};
+
 fn plainIdent(name: []const u8) []const u8 {
     if (name.len >= 3 and name[0] == '@' and name[1] == '"' and name[name.len - 1] == '"') {
         return name[2 .. name.len - 1];
@@ -379,4 +537,75 @@ test "parses structs, unions, enums, aliases and [*]T" {
     const callback = module.decls[5].alias.target.fn_ptr;
     try std.testing.expect(callback.nullable);
     try std.testing.expect(callback.ret == null);
+}
+
+test "parses packed structs" {
+    const source =
+        \\pub const state = enum(u8) { off, on, automatic };
+        \\pub const flags = packed struct(u8) {
+        \\    enabled: bool,
+        \\    mode: u3,
+        \\    level: i4 = 0,
+        \\};
+        \\pub const wide = packed struct {
+        \\    a: u3,
+        \\    b: u5,
+        \\    c: u8,
+        \\};
+        \\pub const with_enum = packed struct(u16) {
+        \\    s: state,
+        \\    x: u8,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 4), module.decls.len);
+
+    const flags = module.decls[1].packed_record;
+    try std.testing.expectEqual(@as(u16, 8), flags.backing.bits);
+    try std.testing.expect(!flags.backing.signed);
+    try std.testing.expectEqual(@as(u16, 8), flags.bit_size);
+    try std.testing.expectEqual(@as(usize, 3), flags.fields.len);
+    try std.testing.expectEqual(std.meta.activeTag(flags.fields[0].kind), .boolean);
+    try std.testing.expectEqual(@as(u16, 0), flags.fields[0].bit_offset);
+    try std.testing.expectEqual(@as(u16, 1), flags.fields[1].bit_offset);
+    try std.testing.expectEqual(@as(u16, 3), flags.fields[1].bit_width);
+    try std.testing.expectEqual(@as(u16, 4), flags.fields[2].bit_offset);
+    try std.testing.expectEqual(@as(u16, 4), flags.fields[2].bit_width);
+    try std.testing.expect(flags.fields[2].kind.int.signed);
+
+    const wide = module.decls[2].packed_record;
+    try std.testing.expectEqual(@as(u16, 16), wide.backing.bits);
+    try std.testing.expect(!wide.backing.signed);
+    try std.testing.expectEqual(@as(u16, 16), wide.bit_size);
+    try std.testing.expectEqual(@as(u16, 0), wide.fields[0].bit_offset);
+    try std.testing.expectEqual(@as(u16, 3), wide.fields[1].bit_offset);
+    try std.testing.expectEqual(@as(u16, 8), wide.fields[2].bit_offset);
+
+    const with_enum = module.decls[3].packed_record;
+    const field_enum = with_enum.fields[0].kind.enumeration;
+    try std.testing.expectEqual(@as(u16, 8), field_enum.backing.bits);
+    try std.testing.expect(!field_enum.non_exhaustive);
+    try std.testing.expectEqual(@as(u16, 0), with_enum.fields[0].bit_offset);
+    try std.testing.expectEqual(@as(u16, 8), with_enum.fields[1].bit_offset);
+}
+
+test "rejects mismatched packed backing" {
+    const source =
+        \\pub const bad = packed struct(u16) {
+        \\    a: u8,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(
+        error.PackedBackingMismatch,
+        parse(arena.allocator(), source),
+    );
 }
