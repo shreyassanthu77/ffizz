@@ -34,7 +34,14 @@ pub fn main(init: std.process.Init) !void {
     const options = try parseArgs(&args);
     const input = options.input.?;
 
-    const source = try std.Io.Dir.cwd().readFileAlloc(io, input, gpa, .unlimited);
+    const source = try std.Io.Dir.cwd().readFileAllocOptions(
+        io,
+        input,
+        gpa,
+        .unlimited,
+        .of(u8),
+        0,
+    );
     defer gpa.free(source);
 
     var arena = std.heap.ArenaAllocator.init(gpa);

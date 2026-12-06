@@ -29,12 +29,8 @@ pub const Error = error{
     EnumBackingUnsupported,
 };
 
-pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ir.Module {
-    const source_z = try allocator.allocSentinel(u8, source.len, 0);
-    defer allocator.free(source_z);
-    @memcpy(source_z, source);
-
-    var ast = try Ast.parse(allocator, source_z, .{});
+pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!ir.Module {
+    var ast = try Ast.parse(allocator, source, .{});
     defer ast.deinit(allocator);
 
     if (ast.errors.len != 0) return error.ParseFailed;
