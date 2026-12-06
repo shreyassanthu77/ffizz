@@ -1,0 +1,7 @@
+.{
+    .name = .ffizz,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0xec1b24de417fe4c6,
+}

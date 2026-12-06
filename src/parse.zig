@@ -1,0 +1,386 @@
+const std = @import("std");
+const ir = @import("ir");
+
+const Ast = std.zig.Ast;
+
+pub const Error = error{
+    OutOfMemory,
+    ParseFailed,
+    UnsupportedDecl,
+    TypedConstant,
+    NoInitializer,
+    NotExtern,
+    NotAField,
+    TupleField,
+    EnumNeedsExplicitTagType,
+    EnumBackingMustBeInt,
+    UnsupportedEnumValue,
+    UnsupportedContainer,
+    OptionalNonPointer,
+    BadPtrType,
+    SliceNotAbi,
+    BadArrayType,
+    SentinelArrayNotAbi,
+    UnsupportedType,
+    BadFnProto,
+    FnNeedsCCallconv,
+    InvalidArrayLength,
+    InvalidFieldType,
+    EnumBackingUnsupported,
+};
+
+pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ir.Module {
+    const source_z = try allocator.allocSentinel(u8, source.len, 0);
+    defer allocator.free(source_z);
+    @memcpy(source_z, source);
+
+    var ast = try Ast.parse(allocator, source_z, .{});
+    defer ast.deinit(allocator);
+
+    if (ast.errors.len != 0) return error.ParseFailed;
+
+    const parser: Parser = .{
+        .allocator = allocator,
+        .ast = &ast,
+        .source = source,
+    };
+
+    var decls: std.ArrayList(ir.Decl) = .empty;
+    errdefer decls.deinit(allocator);
+
+    for (ast.rootDecls()) |decl| {
+        const vd = ast.fullVarDecl(decl) orelse continue;
+        if (vd.ast.type_node != .none) continue;
+        const init = vd.ast.init_node.unwrap() orelse continue;
+        const name = plainIdent(ast.tokenSlice(vd.ast.mut_token + 1));
+        try decls.append(allocator, try parser.parseDecl(name, init));
+    }
+
+    return .{ .decls = try decls.toOwnedSlice(allocator) };
+}
+
+const Parser = struct {
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    source: []const u8,
+
+    fn parseDecl(self: Parser, name: []const u8, node: Ast.Node.Index) Error!ir.Decl {
+        var buf: [2]Ast.Node.Index = undefined;
+        const cd = self.ast.fullContainerDecl(&buf, node) orelse {
+            return .{ .alias = .{
+                .name = try self.dupe(name),
+                .target = try self.parseType(node),
+            } };
+        };
+
+        const kind = self.ast.tokenSlice(cd.ast.main_token);
+        if (std.mem.eql(u8, kind, "struct")) {
+            return self.parseRecord(name, cd, .struct_);
+        }
+        if (std.mem.eql(u8, kind, "union")) {
+            return self.parseRecord(name, cd, .union_);
+        }
+        if (std.mem.eql(u8, kind, "enum")) {
+            return self.parseEnum(name, cd);
+        }
+        if (std.mem.eql(u8, kind, "opaque")) {
+            if (cd.ast.members.len != 0) return error.UnsupportedContainer;
+            return .{ .opaque_ = .{ .name = try self.dupe(name) } };
+        }
+        return error.UnsupportedContainer;
+    }
+
+    fn parseRecord(
+        self: Parser,
+        name: []const u8,
+        cd: Ast.full.ContainerDecl,
+        kind: ir.RecordKind,
+    ) Error!ir.Decl {
+        const layout = if (cd.layout_token) |t| self.ast.tokenSlice(t) else "";
+        if (!std.mem.eql(u8, layout, "extern")) return error.NotExtern;
+
+        var fields: std.ArrayList(ir.Field) = .empty;
+        errdefer fields.deinit(self.allocator);
+
+        for (cd.ast.members) |member| {
+            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            if (cf.ast.tuple_like) return error.TupleField;
+            const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
+            const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
+            const ty = try self.parseType(type_node);
+            switch (ty) {
+                .nothing, .opaque_ptr => return error.InvalidFieldType,
+                else => {},
+            }
+            try fields.append(self.allocator, .{
+                .name = try self.dupe(field_name),
+                .ty = ty,
+            });
+        }
+
+        return .{ .record = .{
+            .name = try self.dupe(name),
+            .kind = kind,
+            .fields = try fields.toOwnedSlice(self.allocator),
+        } };
+    }
+
+    fn parseEnum(self: Parser, name: []const u8, cd: Ast.full.ContainerDecl) Error!ir.Decl {
+        const arg = cd.ast.arg.unwrap() orelse return error.EnumNeedsExplicitTagType;
+        const backing = try self.parseType(arg);
+        switch (backing) {
+            .int => {},
+            .c_int => |kind| switch (kind) {
+                .int, .uint => {},
+                else => return error.EnumBackingUnsupported,
+            },
+            else => return error.EnumBackingMustBeInt,
+        }
+
+        var variants: std.ArrayList(ir.Variant) = .empty;
+        errdefer variants.deinit(self.allocator);
+
+        var value: i128 = 0;
+        var non_exhaustive = false;
+        for (cd.ast.members) |member| {
+            const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
+            const variant_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
+            if (std.mem.eql(u8, variant_name, "_")) {
+                non_exhaustive = true;
+                continue;
+            }
+            if (cf.ast.value_expr.unwrap()) |explicit| {
+                value = std.fmt.parseInt(i128, self.nodeText(explicit), 0) catch
+                    return error.UnsupportedEnumValue;
+            }
+            try variants.append(self.allocator, .{
+                .name = try self.dupe(variant_name),
+                .value = value,
+            });
+            value += 1;
+        }
+
+        return .{ .enumeration = .{
+            .name = try self.dupe(name),
+            .backing = backing,
+            .variants = try variants.toOwnedSlice(self.allocator),
+            .non_exhaustive = non_exhaustive,
+        } };
+    }
+
+    fn parseType(self: Parser, node: Ast.Node.Index) Error!ir.Type {
+        switch (self.ast.nodeTag(node)) {
+            .identifier => return self.parseNamedType(self.ast.tokenSlice(self.ast.nodeMainToken(node))),
+            .optional_type => {
+                const child = self.ast.nodeData(node).node;
+                var ty = try self.parseType(child);
+                switch (ty) {
+                    .ptr => |*p| p.nullable = true,
+                    .fn_ptr => |*f| f.nullable = true,
+                    else => return error.OptionalNonPointer,
+                }
+                return ty;
+            },
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                const info = self.ast.fullPtrType(node) orelse return error.BadPtrType;
+                const size: ir.PointerSize = switch (info.size) {
+                    .one => .one,
+                    .many => .many,
+                    .c => .c,
+                    .slice => return error.SliceNotAbi,
+                };
+
+                if (size == .one) {
+                    switch (self.ast.nodeTag(info.ast.child_type)) {
+                        .fn_proto, .fn_proto_simple, .fn_proto_multi, .fn_proto_one => {
+                            return self.parseType(info.ast.child_type);
+                        },
+                        else => {},
+                    }
+                }
+
+                return .{ .ptr = .{
+                    .child = try self.allocType(info.ast.child_type),
+                    .size = size,
+                    .is_const = info.const_token != null,
+                    .nullable = size == .c,
+                } };
+            },
+            .array_type, .array_type_sentinel => {
+                const info = self.ast.fullArrayType(node) orelse return error.BadArrayType;
+                if (info.ast.sentinel != .none) return error.SentinelArrayNotAbi;
+                const len = std.fmt.parseInt(usize, self.nodeText(info.ast.elem_count), 0) catch
+                    return error.InvalidArrayLength;
+                return .{ .array = .{
+                    .child = try self.allocType(info.ast.elem_type),
+                    .len = len,
+                } };
+            },
+            .fn_proto, .fn_proto_simple, .fn_proto_multi, .fn_proto_one => {
+                return .{ .fn_ptr = try self.parseFn(node) };
+            },
+            else => return error.UnsupportedType,
+        }
+    }
+
+    fn parseNamedType(self: Parser, name: []const u8) Error!ir.Type {
+        const primitives = [_]struct { []const u8, ir.Type }{
+            .{ "i8", .{ .int = .{ .bits = 8, .signed = true } } },
+            .{ "i16", .{ .int = .{ .bits = 16, .signed = true } } },
+            .{ "i32", .{ .int = .{ .bits = 32, .signed = true } } },
+            .{ "i64", .{ .int = .{ .bits = 64, .signed = true } } },
+            .{ "i128", .{ .int = .{ .bits = 128, .signed = true } } },
+            .{ "u8", .{ .int = .{ .bits = 8, .signed = false } } },
+            .{ "u16", .{ .int = .{ .bits = 16, .signed = false } } },
+            .{ "u32", .{ .int = .{ .bits = 32, .signed = false } } },
+            .{ "u64", .{ .int = .{ .bits = 64, .signed = false } } },
+            .{ "u128", .{ .int = .{ .bits = 128, .signed = false } } },
+            .{ "isize", .{ .int = .{ .bits = 0, .signed = true } } },
+            .{ "usize", .{ .int = .{ .bits = 0, .signed = false } } },
+            .{ "f32", .{ .float = .{ .bits = 32 } } },
+            .{ "f64", .{ .float = .{ .bits = 64 } } },
+            .{ "bool", .boolean },
+            .{ "void", .nothing },
+            .{ "anyopaque", .opaque_ptr },
+            .{ "c_char", .{ .c_int = .char } },
+            .{ "c_short", .{ .c_int = .short } },
+            .{ "c_ushort", .{ .c_int = .ushort } },
+            .{ "c_int", .{ .c_int = .int } },
+            .{ "c_uint", .{ .c_int = .uint } },
+            .{ "c_long", .{ .c_int = .long } },
+            .{ "c_ulong", .{ .c_int = .ulong } },
+            .{ "c_longlong", .{ .c_int = .longlong } },
+            .{ "c_ulonglong", .{ .c_int = .ulonglong } },
+        };
+
+        inline for (primitives) |entry| {
+            if (std.mem.eql(u8, name, entry[0])) return entry[1];
+        }
+
+        if (std.mem.eql(u8, name, "noreturn") or
+            std.mem.eql(u8, name, "anytype") or
+            std.mem.eql(u8, name, "comptime_int") or
+            std.mem.eql(u8, name, "comptime_float") or
+            std.mem.eql(u8, name, "anyerror") or
+            std.mem.eql(u8, name, "c_longdouble") or
+            std.mem.eql(u8, name, "f16") or
+            std.mem.eql(u8, name, "f80") or
+            std.mem.eql(u8, name, "f128"))
+        {
+            return error.UnsupportedType;
+        }
+
+        return .{ .named = try self.dupe(name) };
+    }
+
+    fn parseFn(self: Parser, node: Ast.Node.Index) Error!ir.Fn {
+        var buf: [1]Ast.Node.Index = undefined;
+        const fp = self.ast.fullFnProto(&buf, node) orelse return error.BadFnProto;
+
+        const cc = fp.ast.callconv_expr.unwrap() orelse return error.FnNeedsCCallconv;
+        const cc_text = self.nodeText(cc);
+        if (!std.mem.eql(u8, cc_text, ".c") and !std.mem.eql(u8, cc_text, ".C")) {
+            return error.FnNeedsCCallconv;
+        }
+
+        var params: std.ArrayList(ir.Type) = .empty;
+        errdefer params.deinit(self.allocator);
+        for (fp.ast.params) |param| {
+            try params.append(self.allocator, try self.parseType(param));
+        }
+
+        var ret: ?*const ir.Type = null;
+        if (fp.ast.return_type.unwrap()) |ret_node| {
+            const ret_ty = try self.parseType(ret_node);
+            switch (ret_ty) {
+                .nothing => {},
+                else => ret = try self.allocTypeValue(ret_ty),
+            }
+        }
+
+        return .{
+            .params = try params.toOwnedSlice(self.allocator),
+            .ret = ret,
+        };
+    }
+
+    fn allocType(self: Parser, node: Ast.Node.Index) Error!*const ir.Type {
+        return self.allocTypeValue(try self.parseType(node));
+    }
+
+    fn allocTypeValue(self: Parser, ty: ir.Type) Error!*const ir.Type {
+        const result = try self.allocator.create(ir.Type);
+        result.* = ty;
+        return result;
+    }
+
+    fn dupe(self: Parser, s: []const u8) Error![]const u8 {
+        return self.allocator.dupe(u8, s);
+    }
+
+    fn nodeText(self: Parser, node: Ast.Node.Index) []const u8 {
+        const first = self.ast.firstToken(node);
+        const last = self.ast.lastToken(node);
+        const start = self.ast.tokenStart(first);
+        const end = self.ast.tokenStart(last) + self.ast.tokenSlice(last).len;
+        return self.source[start..end];
+    }
+};
+
+fn plainIdent(name: []const u8) []const u8 {
+    if (name.len >= 3 and name[0] == '@' and name[1] == '"' and name[name.len - 1] == '"') {
+        return name[2 .. name.len - 1];
+    }
+    return name;
+}
+
+test "parses structs, unions, enums, aliases and [*]T" {
+    const source =
+        \\pub const point = extern struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\    name: [*]const u8,
+        \\};
+        \\
+        \\pub const value = extern union {
+        \\    i: c_int,
+        \\    f: f32,
+        \\};
+        \\
+        \\pub const color = enum(c_int) {
+        \\    red,
+        \\    green = 5,
+        \\    blue,
+        \\};
+        \\
+        \\pub const Handle = opaque {};
+        \\pub const BytePtr = [*c]u8;
+        \\pub const Callback = ?*const fn (c_int) callconv(.c) void;
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const module = try parse(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 6), module.decls.len);
+
+    const point = module.decls[0].record;
+    try std.testing.expectEqual(ir.RecordKind.struct_, point.kind);
+    try std.testing.expectEqual(@as(usize, 3), point.fields.len);
+    try std.testing.expectEqual(ir.PointerSize.many, point.fields[2].ty.ptr.size);
+    try std.testing.expect(point.fields[2].ty.ptr.is_const);
+
+    const color = module.decls[2].enumeration;
+    try std.testing.expectEqual(@as(usize, 3), color.variants.len);
+    try std.testing.expectEqual(@as(i128, 5), color.variants[1].value);
+    try std.testing.expectEqual(@as(i128, 6), color.variants[2].value);
+    try std.testing.expect(!color.non_exhaustive);
+
+    const byte_ptr = module.decls[4].alias.target.ptr;
+    try std.testing.expectEqual(ir.PointerSize.c, byte_ptr.size);
+    try std.testing.expect(byte_ptr.nullable);
+
+    const callback = module.decls[5].alias.target.fn_ptr;
+    try std.testing.expect(callback.nullable);
+    try std.testing.expect(callback.ret == null);
+}
