@@ -36,9 +36,21 @@ pub const Error = error{
     PackedTargetDependent,
     UnknownType,
     UnsupportedPackedField,
+    FileStructUnnamed,
+    FileStructNameConflict,
 };
 
 pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!ir.Module {
+    return parseNamed(allocator, source, null);
+}
+
+/// Parses `source`, using `fallback_file_name` to name the file struct when it
+/// has top-level fields but no `pub const name = @This();` declaration.
+pub fn parseNamed(
+    allocator: std.mem.Allocator,
+    source: [:0]const u8,
+    fallback_file_name: ?[]const u8,
+) Error!ir.Module {
     var ast = try Ast.parse(allocator, source, .{});
     defer ast.deinit(allocator);
 
@@ -53,17 +65,71 @@ pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!ir.Module
     var decls: std.ArrayList(ir.Decl) = .empty;
     errdefer decls.deinit(allocator);
 
+    var file_fields: std.ArrayList(ir.Field) = .empty;
+    errdefer file_fields.deinit(allocator);
+
+    var file_name: ?[]const u8 = null;
+
     for (ast.rootDecls()) |decl| {
+        if (ast.fullContainerField(decl)) |cf| {
+            try file_fields.append(allocator, try parser.parseField(cf));
+            continue;
+        }
+
         const vd = ast.fullVarDecl(decl) orelse continue;
         if (vd.ast.type_node != .none) continue;
         const init = vd.ast.init_node.unwrap() orelse continue;
         const name = plainIdent(ast.tokenSlice(vd.ast.mut_token + 1));
+
+        if (isThis(&ast, init)) {
+            file_name = name;
+            continue;
+        }
+
         try decls.append(allocator, try parser.parseDecl(name, init));
+    }
+
+    if (file_fields.items.len != 0) {
+        const name = file_name orelse fallback_file_name orelse
+            return error.FileStructUnnamed;
+
+        for (decls.items) |decl| {
+            if (std.mem.eql(u8, declName(decl), name)) {
+                return error.FileStructNameConflict;
+            }
+        }
+
+        try decls.insert(allocator, 0, .{ .record = .{
+            .name = try parser.dupe(name),
+            .kind = .struct_,
+            .fields = try file_fields.toOwnedSlice(allocator),
+        } });
     }
 
     const owned = try decls.toOwnedSlice(allocator);
     try resolvePackedRecords(allocator, owned);
     return .{ .decls = owned };
+}
+
+fn isThis(ast: *const Ast, node: Ast.Node.Index) bool {
+    return switch (ast.nodeTag(node)) {
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "@This"),
+        else => false,
+    };
+}
+
+fn declName(decl: ir.Decl) []const u8 {
+    return switch (decl) {
+        .alias => |alias| alias.name,
+        .enumeration => |enumeration| enumeration.name,
+        .packed_record => |record| record.name,
+        .record => |record| record.name,
+        .opaque_ => |op| op.name,
+    };
 }
 
 const Parser = struct {
@@ -118,18 +184,7 @@ const Parser = struct {
 
         for (cd.ast.members) |member| {
             const cf = self.ast.fullContainerField(member) orelse return error.NotAField;
-            if (cf.ast.tuple_like) return error.TupleField;
-            const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
-            const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
-            const ty = try self.parseType(type_node);
-            switch (ty) {
-                .nothing, .opaque_ptr => return error.InvalidFieldType,
-                else => {},
-            }
-            try fields.append(self.allocator, .{
-                .name = try self.dupe(field_name),
-                .ty = ty,
-            });
+            try fields.append(self.allocator, try self.parseField(cf));
         }
 
         return .{ .record = .{
@@ -137,6 +192,23 @@ const Parser = struct {
             .kind = kind,
             .fields = try fields.toOwnedSlice(self.allocator),
         } };
+    }
+
+    fn parseField(self: Parser, cf: Ast.full.ContainerField) Error!ir.Field {
+        if (cf.ast.tuple_like) return error.TupleField;
+
+        const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
+        const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
+        const ty = try self.parseType(type_node);
+        switch (ty) {
+            .nothing, .opaque_ptr => return error.InvalidFieldType,
+            else => {},
+        }
+
+        return .{
+            .name = try self.dupe(field_name),
+            .ty = ty,
+        };
     }
 
     fn parsePackedRecord(
@@ -384,14 +456,7 @@ fn resolvePackedRecords(allocator: std.mem.Allocator, decls: []ir.Decl) Error!vo
     defer table.deinit(allocator);
 
     for (decls, 0..) |decl, index| {
-        const name = switch (decl) {
-            .alias => |alias| alias.name,
-            .enumeration => |enumeration| enumeration.name,
-            .packed_record => |record| record.name,
-            .record => |record| record.name,
-            .opaque_ => |op| op.name,
-        };
-        try table.put(allocator, name, index);
+        try table.put(allocator, declName(decl), index);
     }
 
     var resolved: std.StringHashMapUnmanaged(void) = .empty;
@@ -688,5 +753,75 @@ test "rejects recursive packed structs" {
     try std.testing.expectError(
         error.PackedRecordCycle,
         parse(arena.allocator(), source),
+    );
+}
+
+test "parses file struct fields" {
+    const source =
+        \\pub const message = @This();
+        \\
+        \\id: u32,
+        \\body: payload,
+        \\
+        \\pub const payload = extern struct {
+        \\    len: u64,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 2), module.decls.len);
+
+    const message = module.decls[0].record;
+    try std.testing.expectEqualStrings("message", message.name);
+    try std.testing.expectEqual(ir.RecordKind.struct_, message.kind);
+    try std.testing.expectEqual(@as(usize, 2), message.fields.len);
+    try std.testing.expectEqualStrings("id", message.fields[0].name);
+    try std.testing.expectEqualStrings("body", message.fields[1].name);
+    try std.testing.expectEqualStrings("payload", message.fields[1].ty.named);
+
+    try std.testing.expectEqualStrings("payload", module.decls[1].record.name);
+}
+
+test "names file struct from fallback" {
+    const source = "value: u8,\n";
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parseNamed(allocator, source, "widget");
+    try std.testing.expectEqual(@as(usize, 1), module.decls.len);
+    try std.testing.expectEqualStrings("widget", module.decls[0].record.name);
+}
+
+test "rejects unnamed file struct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(
+        error.FileStructUnnamed,
+        parse(arena.allocator(), "value: u8,\n"),
+    );
+}
+
+test "rejects file struct name conflict" {
+    const source =
+        \\pub const widget = extern struct {
+        \\    value: u8,
+        \\};
+        \\
+        \\value: u8,
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(
+        error.FileStructNameConflict,
+        parseNamed(arena.allocator(), source, "widget"),
     );
 }

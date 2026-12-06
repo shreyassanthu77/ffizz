@@ -29,16 +29,8 @@ pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, module: ir.Module)
     }
     try w.writeAll("\n");
 
-    try writePackedDefinitions(allocator, w, module);
+    try writeDefinitions(allocator, w, module);
     try w.writeAll("\n");
-
-    for (module.decls) |decl| {
-        switch (decl) {
-            .record => |record| try writeRecord(w, record),
-            .enumeration => |enumeration| try writeEnum(w, enumeration),
-            else => {},
-        }
-    }
 }
 
 fn writeForward(w: *std.Io.Writer, decl: ir.Decl) !void {
@@ -71,53 +63,124 @@ fn writeAlias(w: *std.Io.Writer, alias: ir.Alias) !void {
     try w.writeAll(";\n");
 }
 
-fn writePackedDefinitions(
+const DefinitionState = enum { unvisited, visiting, done };
+
+fn writeDefinitions(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
     module: ir.Module,
 ) !void {
-    const visited = try allocator.alloc(bool, module.decls.len);
-    defer allocator.free(visited);
-    @memset(visited, false);
+    const states = try allocator.alloc(DefinitionState, module.decls.len);
+    defer allocator.free(states);
+    @memset(states, .unvisited);
 
-    for (module.decls, 0..) |*decl, index| {
-        if (decl.* == .packed_record) {
-            try writePackedDefinition(w, module, index, visited);
-        }
-    }
-}
-
-fn writePackedDefinition(
-    w: *std.Io.Writer,
-    module: ir.Module,
-    index: usize,
-    visited: []bool,
-) !void {
-    if (visited[index]) return;
-    visited[index] = true;
-
-    const record = &module.decls[index].packed_record;
-    for (record.fields) |field| {
-        switch (field.kind) {
-            .packed_record => |nested| {
-                if (findPackedIndex(module, nested.record)) |nested_index| {
-                    try writePackedDefinition(w, module, nested_index, visited);
-                }
-            },
+    for (module.decls, 0..) |decl, index| {
+        switch (decl) {
+            .record, .packed_record, .enumeration => try writeDefinition(w, module, index, states),
             else => {},
         }
     }
-
-    try writePacked(w, record.*);
 }
 
-fn findPackedIndex(module: ir.Module, record: *const ir.PackedRecord) ?usize {
-    for (module.decls, 0..) |*decl, index| {
-        if (decl.* == .packed_record and &decl.packed_record == record) {
-            return index;
-        }
+fn writeDefinition(
+    w: *std.Io.Writer,
+    module: ir.Module,
+    index: usize,
+    states: []DefinitionState,
+) anyerror!void {
+    switch (states[index]) {
+        .done => return,
+        .visiting => return error.CyclicType,
+        .unvisited => {},
+    }
+    states[index] = .visiting;
+
+    switch (module.decls[index]) {
+        .record => |record| {
+            for (record.fields) |field| {
+                try writeDependencies(w, module, field.ty, states);
+            }
+        },
+        .packed_record => |record| {
+            if (packedIsPlain(record)) {
+                for (record.fields) |field| {
+                    try writeDependencies(w, module, field.ty, states);
+                }
+            }
+        },
+        .enumeration => {},
+        else => unreachable,
+    }
+
+    switch (module.decls[index]) {
+        .record => |record| try writeRecord(w, record),
+        .packed_record => |record| try writePacked(w, record),
+        .enumeration => |enumeration| try writeEnum(w, enumeration),
+        else => unreachable,
+    }
+
+    states[index] = .done;
+}
+
+fn writeDependencies(
+    w: *std.Io.Writer,
+    module: ir.Module,
+    ty: ir.Type,
+    states: []DefinitionState,
+) anyerror!void {
+    try writeDependenciesDepth(w, module, ty, states, 0);
+}
+
+fn writeDependenciesDepth(
+    w: *std.Io.Writer,
+    module: ir.Module,
+    ty: ir.Type,
+    states: []DefinitionState,
+    depth: u8,
+) anyerror!void {
+    if (depth > 32) return error.AliasCycle;
+
+    switch (ty) {
+        .named => |name| {
+            const index = findDeclIndex(module, name) orelse return;
+            switch (module.decls[index]) {
+                .record, .packed_record, .enumeration => try writeDefinition(w, module, index, states),
+                .alias => |alias| try writeDependenciesDepth(
+                    w,
+                    module,
+                    alias.target,
+                    states,
+                    depth + 1,
+                ),
+                else => {},
+            }
+        },
+        .array => |array| try writeDependenciesDepth(
+            w,
+            module,
+            array.child.*,
+            states,
+            depth,
+        ),
+        else => {},
+    }
+}
+
+fn findDeclIndex(module: ir.Module, name: []const u8) ?usize {
+    for (module.decls, 0..) |decl, index| {
+        if (std.mem.eql(u8, declName(decl), name)) return index;
     }
     return null;
+}
+
+fn declName(decl: ir.Decl) []const u8 {
+    return switch (decl) {
+        .alias => |alias| alias.name,
+        .enumeration => |enumeration| enumeration.name,
+        .packed_record => |record| record.name,
+        .record => |record| record.name,
+        .opaque_ => |op| op.name,
+    };
 }
 
 fn writePacked(w: *std.Io.Writer, record: ir.PackedRecord) !void {
@@ -580,4 +643,46 @@ test "emits nested packed structs" {
     try std.testing.expect(std.mem.indexOf(u8, c, "uint32_t inner_b : 3;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "uint32_t inner_c : 4;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(struct aligned) == 4") != null);
+}
+
+test "orders C definitions by dependency" {
+    const parse = @import("parse.zig");
+    const source =
+        \\pub const outer = extern struct {
+        \\    inner: inner,
+        \\    tag: tag,
+        \\};
+        \\pub const tag = enum(u8) { a, b };
+        \\pub const inner = extern struct {
+        \\    x: u8,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    const c = try emit(allocator, module);
+
+    const inner_at = std.mem.indexOf(u8, c, "struct inner {").?;
+    const outer_at = std.mem.indexOf(u8, c, "struct outer {").?;
+    const tag_at = std.mem.indexOf(u8, c, "enum tag : uint8_t {").?;
+    try std.testing.expect(inner_at < outer_at);
+    try std.testing.expect(tag_at < outer_at);
+}
+
+test "rejects by-value dependency cycles" {
+    const parse = @import("parse.zig");
+    const source =
+        \\pub const a = extern struct { b: b };
+        \\pub const b = extern struct { a: a };
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    try std.testing.expectError(error.CyclicType, emit(allocator, module));
 }

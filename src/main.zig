@@ -33,17 +33,7 @@ pub fn main(init: std.process.Init) !void {
     const options = try parseArgs(&args);
     const input = options.input.?;
 
-    const source = try std.Io.Dir.cwd().readFileAllocOptions(
-        io,
-        input,
-        gpa,
-        .unlimited,
-        .of(u8),
-        0,
-    );
-    defer gpa.free(source);
-
-    var parsed = try ffizz.parse(gpa, source);
+    var parsed = try ffizz.parseFile(gpa, io, input);
     defer parsed.deinit();
 
     if (!options.any()) {

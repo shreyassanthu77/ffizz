@@ -130,6 +130,7 @@ union value {
 ## Supported
 
 - `extern struct`, `extern union`
+- file structs (top-level fields), named with `@This()` or the file stem
 - `packed struct` with integer, `bool`, integer-backed enum, and nested packed struct fields
 - `enum(c_int)`, `enum(u8)`, and other integer-backed enums
 - `opaque {}`
@@ -153,6 +154,28 @@ Non-null pointers use `NonNull<T>`:
 `NonNull<T>` does not encode `const`; both `*T` and `*const T` become `NonNull<T>`.
 
 C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
+
+### File structs
+
+A Zig file with top-level fields is treated as a struct. Use `@This()` to name it:
+
+```zig
+// message.zig
+pub const message = @This();
+
+id: u32,
+payload: body,
+
+pub const body = extern struct {
+    len: u64,
+};
+```
+
+Top-level fields use container syntax, so they are comma-separated. The `@This()` declaration only provides the name; it is not emitted.
+
+Without `@This()`, the file stem names the struct: `message.zig` becomes `message`. That fallback is used by the CLI, the build helper, and `ffizz.parseFile`; `ffizz.parse` takes in-memory source, so file structs passed to it need `@This()`.
+
+C definitions are emitted in dependency order, so a file struct can reference types declared after its fields.
 
 ### Packed structs
 
@@ -300,6 +323,13 @@ pub fn main(init: std.process.Init) !void {
 ```
 
 `Parsed` owns its parse arena; `deinit` frees it. `parsed.module` exposes the raw type IR if you need it.
+
+With source from disk, use `parseFile`, which also names file structs from the file stem:
+
+```zig
+var parsed = try ffizz.parseFile(gpa, init.io, "src/types.zig");
+defer parsed.deinit();
+```
 
 The build exposes only the `ffizz` module.
 
