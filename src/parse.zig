@@ -601,6 +601,7 @@ const Resolver = struct {
                         if (backing.bits == 0) return error.PackedTargetDependent;
                         if (backing.bits > 128) return error.PackedFieldTooLarge;
                         break :blk .{ .enumeration = .{
+                            .name = enumeration.name,
                             .backing = backing,
                             .non_exhaustive = enumeration.non_exhaustive,
                         } };
@@ -871,6 +872,27 @@ test "rejects file struct name conflict" {
         error.FileStructNameConflict,
         parseNamed(arena.allocator(), source, "widget"),
     );
+}
+
+test "parses non-exhaustive enum wrappers" {
+    const source =
+        \\pub const index = enum(u32) {
+        \\    _,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 1), module.decls.len);
+
+    const index = module.decls[0].enumeration;
+    try std.testing.expect(index.non_exhaustive);
+    try std.testing.expectEqual(@as(usize, 0), index.variants.len);
+    try std.testing.expectEqual(@as(u16, 32), index.backing.int.bits);
+    try std.testing.expect(!index.backing.int.signed);
 }
 
 test "skips private root declarations" {

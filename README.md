@@ -133,6 +133,7 @@ union value {
 - file structs (top-level fields), named with `@This()` or the file stem
 - `packed struct` with integer, `bool`, integer-backed enum, and nested packed struct fields
 - `enum(c_int)`, `enum(u8)`, and other integer-backed enums
+- non-exhaustive enums as transparent Rust newtypes (`typedef` integer aliases in C)
 - `opaque {}`
 - type aliases
 - `i8`..`i128`, `u8`..`u128`, `isize`, `usize`, `f32`, `f64`, `bool`
@@ -156,6 +157,36 @@ Non-null pointers use `NonNull<T>`:
 C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
 
 Only `pub` root declarations are emitted. Inside structs, unions, packed structs, and enums, only fields and enum variants are read; other declarations are skipped. Any named type that is not declared in the same file is rejected rather than emitted as-is.
+
+A non-exhaustive enum is a transparent Rust newtype:
+
+```zig
+pub const index = enum(u32) {
+    _,
+};
+```
+
+```rust
+#[repr(transparent)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct index(pub u32);
+
+impl index {
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+```
+
+```c
+typedef uint32_t index;
+```
+
+Non-exhaustive enums with variants get the same newtype with associated constants (`state::off`), not free constants.
 
 ### File structs
 

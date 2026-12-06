@@ -58,6 +58,7 @@ pub const PackedFieldKind = union(enum) {
 };
 
 pub const PackedEnum = struct {
+    name: []const u8,
     backing: Int,
     non_exhaustive: bool,
 };

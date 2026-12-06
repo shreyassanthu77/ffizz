@@ -43,9 +43,15 @@ fn writeForward(w: *std.Io.Writer, decl: ir.Decl) !void {
             try w.print("typedef {s} {s} {s};\n", .{ keyword, record.name, record.name });
         },
         .enumeration => |enumeration| {
-            try w.print("enum {s} : ", .{enumeration.name});
-            try writeCType(w, enumeration.backing);
-            try w.print(";\ntypedef enum {s} {s};\n", .{ enumeration.name, enumeration.name });
+            if (enumeration.non_exhaustive and enumeration.variants.len == 0) {
+                try w.writeAll("typedef ");
+                try writeCType(w, enumeration.backing);
+                try w.print(" {s};\n", .{enumeration.name});
+            } else {
+                try w.print("enum {s} : ", .{enumeration.name});
+                try writeCType(w, enumeration.backing);
+                try w.print(";\ntypedef enum {s} {s};\n", .{ enumeration.name, enumeration.name });
+            }
         },
         .packed_record => |record| {
             try w.print("typedef struct {s} {s};\n", .{ record.name, record.name });
@@ -115,7 +121,11 @@ fn writeDefinition(
     switch (module.decls[index]) {
         .record => |record| try writeRecord(w, record),
         .packed_record => |record| try writePacked(w, record),
-        .enumeration => |enumeration| try writeEnum(w, enumeration),
+        .enumeration => |enumeration| {
+            if (!(enumeration.non_exhaustive and enumeration.variants.len == 0)) {
+                try writeEnum(w, enumeration);
+            }
+        },
         else => unreachable,
     }
 
@@ -685,4 +695,23 @@ test "rejects by-value dependency cycles" {
 
     const module = try parse.parse(allocator, source);
     try std.testing.expectError(error.CyclicType, emit(allocator, module));
+}
+
+test "emits non-exhaustive enum wrappers as typedefs" {
+    const parse = @import("parse.zig");
+    const source =
+        \\pub const index = enum(u32) {
+        \\    _,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    const c = try emit(allocator, module);
+
+    try std.testing.expect(std.mem.indexOf(u8, c, "typedef uint32_t index;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "enum index") == null);
 }

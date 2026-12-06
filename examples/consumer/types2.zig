@@ -1,11 +1,16 @@
 pub const item = extern struct {
     id: u64,
     flags: u32,
+    slot: index,
 };
 
 pub const status = enum(c_uint) {
     ok,
     failed,
+};
+
+pub const index = enum(u32) {
+    _,
 };
 
 pub const permissions = packed struct(u8) {
