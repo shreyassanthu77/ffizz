@@ -1,5 +1,5 @@
 const std = @import("std");
-const ir = @import("ir");
+const ir = @import("ir.zig");
 
 pub fn emit(allocator: std.mem.Allocator, module: ir.Module) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -489,7 +489,7 @@ fn writeCParam(w: *std.Io.Writer, ty: ir.Type) anyerror!void {
 }
 
 test "emits C" {
-    const parse = @import("parse");
+    const parse = @import("parse.zig");
     const source =
         \\pub const point = extern struct {
         \\    x: i32,
@@ -544,7 +544,7 @@ test "emits C" {
 }
 
 test "emits nested packed structs" {
-    const parse = @import("parse");
+    const parse = @import("parse.zig");
     const source =
         \\pub const aligned = packed struct(u32) {
         \\    x: u16,

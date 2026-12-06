@@ -1,7 +1,7 @@
 const std = @import("std");
-const cli = @import("src/main.zig");
+const output_mod = @import("src/output.zig");
 
-pub const Output = cli.Output;
+pub const Output = output_mod.Output;
 
 pub const Ffizz = struct {
     b: *std.Build,
@@ -75,49 +75,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const ir_mod = b.addModule("ir", .{
-        .root_source_file = b.path("src/ir.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const parse_mod = b.addModule("parse", .{
-        .root_source_file = b.path("src/parse.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ir", .module = ir_mod },
-        },
-    });
-
-    const emit_rust_mod = b.addModule("emit_rust", .{
-        .root_source_file = b.path("src/emit_rust.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ir", .module = ir_mod },
-        },
-    });
-
-    const emit_c_mod = b.addModule("emit_c", .{
-        .root_source_file = b.path("src/emit_c.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ir", .module = ir_mod },
-        },
-    });
-
-    const ffizz_mod = b.addModule("ffizz", .{
+    _ = b.addModule("ffizz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ir", .module = ir_mod },
-            .{ .name = "parse", .module = parse_mod },
-            .{ .name = "emit_rust", .module = emit_rust_mod },
-            .{ .name = "emit_c", .module = emit_c_mod },
-        },
     });
 
     const exe = b.addExecutable(.{
@@ -126,9 +87,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ffizz", .module = ffizz_mod },
-            },
         }),
     });
     b.installArtifact(exe);
@@ -146,12 +104,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ir", .module = ir_mod },
-                .{ .name = "parse", .module = parse_mod },
-                .{ .name = "emit_rust", .module = emit_rust_mod },
-                .{ .name = "emit_c", .module = emit_c_mod },
-            },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
@@ -161,9 +113,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ffizz", .module = ffizz_mod },
-            },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(cli_tests).step);

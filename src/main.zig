@@ -1,20 +1,19 @@
 const std = @import("std");
+const Output = @import("output.zig").Output;
 
-pub const Output = enum { rust, c };
-
-pub const Options = struct {
+const Options = struct {
     input: ?[]const u8 = null,
     paths: [@typeInfo(Output).@"enum".field_names.len]?[]const u8 = @splat(null),
 
-    pub fn set(self: *Options, output: Output, path: []const u8) void {
+    fn set(self: *Options, output: Output, path: []const u8) void {
         self.paths[@intCast(@backingInt(output))] = path;
     }
 
-    pub fn get(self: Options, output: Output) ?[]const u8 {
+    fn get(self: Options, output: Output) ?[]const u8 {
         return self.paths[@intCast(@backingInt(output))];
     }
 
-    pub fn any(self: Options) bool {
+    fn any(self: Options) bool {
         for (self.paths) |path| {
             if (path != null) return true;
         }
@@ -23,7 +22,7 @@ pub const Options = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const ffizz = @import("ffizz");
+    const ffizz = @import("root.zig");
     const gpa = init.gpa;
     const io = init.io;
 
@@ -44,12 +43,12 @@ pub fn main(init: std.process.Init) !void {
     );
     defer gpa.free(source);
 
-    const allocator = init.arena.allocator();
-
-    const module = try ffizz.parse.parse(allocator, source);
+    var parsed = try ffizz.parse(gpa, source);
+    defer parsed.deinit();
 
     if (!options.any()) {
-        const rust = try ffizz.emit_rust.emit(allocator, module);
+        const rust = try parsed.emit(gpa, .rust);
+        defer gpa.free(rust);
         try std.Io.File.stdout().writeStreamingAll(io, rust);
         return;
     }
@@ -57,10 +56,8 @@ pub fn main(init: std.process.Init) !void {
     inline for (@typeInfo(Output).@"enum".field_names) |field_name| {
         const output = @field(Output, field_name);
         if (options.get(output)) |path| {
-            const text = switch (output) {
-                .rust => try ffizz.emit_rust.emit(allocator, module),
-                .c => try ffizz.emit_c.emit(allocator, module),
-            };
+            const text = try parsed.emit(gpa, output);
+            defer gpa.free(text);
             try writeOutput(io, path, text);
         }
     }

@@ -283,20 +283,25 @@ Not supported: slices (`[]T`), sentinel arrays, tagged unions, error unions, inl
 ## Library
 
 ```zig
-const parse = @import("parse");
-const emit_rust = @import("emit_rust");
-const emit_c = @import("emit_c");
+const ffizz = @import("ffizz");
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.arena.allocator();
+    const gpa = init.gpa;
 
-    const module = try parse.parse(allocator, source); // source: [:0]const u8
-    const rust = try emit_rust.emit(allocator, module);
-    const c = try emit_c.emit(allocator, module);
+    var parsed = try ffizz.parse(gpa, source); // source: [:0]const u8
+    defer parsed.deinit();
+
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
 }
 ```
 
-The build exposes `ir`, `parse`, `emit_rust`, and `emit_c` modules, plus the `ffizz` module re-exporting them.
+`Parsed` owns its parse arena; `deinit` frees it. `parsed.module` exposes the raw type IR if you need it.
+
+The build exposes only the `ffizz` module.
 
 ## License
 

@@ -1,5 +1,5 @@
 const std = @import("std");
-const ir = @import("ir");
+const ir = @import("ir.zig");
 
 pub fn emit(allocator: std.mem.Allocator, module: ir.Module) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -421,7 +421,7 @@ fn isRustKeyword(name: []const u8) bool {
 }
 
 test "emits repr(C) rust" {
-    const parse = @import("parse");
+    const parse = @import("parse.zig");
     const source =
         \\pub const point = extern struct {
         \\    x: i32,
@@ -486,7 +486,7 @@ test "emits repr(C) rust" {
 }
 
 test "emits nested packed struct accessors" {
-    const parse = @import("parse");
+    const parse = @import("parse.zig");
     const source =
         \\pub const inner = packed struct(u8) {
         \\    a: bool,
