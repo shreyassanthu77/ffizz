@@ -2,16 +2,36 @@
 
 Parse a small subset of Zig FFI type declarations into a type IR, then emit Rust and C.
 
-## Usage
+## Installation
 
 ```sh
-zig build run -- types.zig
-zig build run -- types.zig --rust types.rs --c types.h
+zig fetch --save git+https://github.com/shreyassanthu77/ffizz
 ```
 
-With no output flags, Rust is written to stdout. C output is C23.
+This adds `ffizz` to `build.zig.zon`.
 
-Input is a Zig file containing only `pub const` type declarations:
+## build.zig
+
+```zig
+const std = @import("std");
+const ffizz = @import("ffizz");
+
+pub fn build(b: *std.Build) void {
+    const g = ffizz.init(b);
+
+    const rs = g.gen(b.path("src/types.zig"), .rust);
+    const h = g.gen(b.path("src/types.zig"), .c);
+
+    b.getInstallStep().dependOn(&b.addInstallFile(rs, "include/types.rs").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(h, "include/types.h").step);
+}
+```
+
+`init` resolves the dependency once. `gen` caches one run step per source, so `.rust` and `.c` for the same file run the generator once and emit both. A full consumer is in `examples/consumer`.
+
+## Example
+
+Input `src/types.zig`:
 
 ```zig
 pub const point = extern struct {
@@ -33,55 +53,79 @@ pub const value = extern union {
 };
 
 pub const Handle = opaque {};
-pub const BytePtr = [*c]u8;
 pub const Callback = ?*const fn (c_int) callconv(.c) void;
 ```
 
-## Build integration
+Generated `include/types.rs`:
 
-`ffizz.init` resolves the dependency once with `dependencyFromBuildZig`, so the consumer does not call `b.dependency`. `gen` caches one run step per source: requesting `.rust` and `.c` for the same file runs the CLI once and emits both. Different source files get separate run steps.
-
-```zig
-// build.zig
-const ffizz = @import("ffizz");
-
-pub fn build(b: *std.Build) void {
-    const g = ffizz.init(b);
-
-    const rs = g.gen(b.path("src/types.zig"), .rust);
-    const h = g.gen(b.path("src/types.zig"), .c);
-
-    b.getInstallStep().dependOn(&b.addInstallFile(rs, "include/types.rs").step);
-    b.getInstallStep().dependOn(&b.addInstallFile(h, "include/types.h").step);
+```rust
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct point {
+    pub x: i32,
+    pub y: i32,
+    pub next: Option<NonNull<point>>,
+    pub name: NonNull<u8>,
 }
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum color {
+    red = 0,
+    green = 5,
+    blue = 6,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union value {
+    pub i: c_int,
+    pub f: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Handle {
+    _private: [u8; 0],
+}
+
+pub type Callback = Option<unsafe extern "C" fn(c_int)>;
 ```
 
-`build.zig.zon` must declare the dependency:
+Generated `include/types.h`:
 
-```zig
-.dependencies = .{
-    .ffizz = .{ .path = "../ffizz" },
-},
+```c
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct point point;
+enum color : int;
+typedef enum color color;
+typedef union value value;
+typedef struct Handle Handle;
+
+typedef void (*Callback)(int);
+
+struct point {
+    int32_t x;
+    int32_t y;
+    point *next;
+    const uint8_t *name;
+};
+
+enum color : int {
+    red = 0,
+    green = 5,
+    blue = 6,
+};
+
+union value {
+    int i;
+    float f;
+};
 ```
-
-Or wire it manually:
-
-```zig
-const dep = b.dependency("ffizz", .{
-    .target = b.graph.host,
-    .optimize = .Debug,
-});
-const run = b.addRunArtifact(dep.artifact("ffizz"));
-run.addFileArg(b.path("src/types.zig"));
-run.addArg("--c");
-const header = run.addOutputFileArg2("types.h", .{});
-run.addArg("--rust");
-const rust = run.addOutputFileArg2("types.rs", .{});
-b.getInstallStep().dependOn(&b.addInstallFile(header, "include/types.h").step);
-b.getInstallStep().dependOn(&b.addInstallFile(rust, "include/types.rs").step);
-```
-
-See `examples/consumer` for a working build.
 
 ## Supported
 
@@ -95,8 +139,6 @@ See `examples/consumer` for a working build.
 - `[N]T`
 - `fn (...) callconv(.c) T` function pointers
 
-Not supported: slices (`[]T`), sentinel arrays, packed structs/bitfields, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
-
 Non-null pointers use `NonNull<T>`:
 
 | Zig | Rust |
@@ -107,12 +149,15 @@ Non-null pointers use `NonNull<T>`:
 | `?[*]T` | `Option<NonNull<T>>` |
 | `[*c]T` | `Option<NonNull<T>>` |
 
-`NonNull<T>` does not encode `const`; both `*T` and `*const T` become `NonNull<T>`. Optional C function pointers become `Option<unsafe extern "C" fn(...)>`.
+`NonNull<T>` does not encode `const`; both `*T` and `*const T` become `NonNull<T>`.
+
+C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
+
+Not supported: slices (`[]T`), sentinel arrays, packed structs/bitfields, tagged unions, error unions, inline anonymous containers, non-`extern` structs/unions.
 
 ## Library
 
 ```zig
-const ir = @import("ir");
 const parse = @import("parse");
 const emit_rust = @import("emit_rust");
 const emit_c = @import("emit_c");
@@ -120,15 +165,13 @@ const emit_c = @import("emit_c");
 var arena = std.heap.ArenaAllocator.init(gpa);
 defer arena.deinit();
 
-const module = try parse.parse(arena.allocator(), source);
+const module = try parse.parse(arena.allocator(), source); // source: [:0]const u8
 const rust = try emit_rust.emit(arena.allocator(), module);
 const c = try emit_c.emit(arena.allocator(), module);
 ```
 
 The build exposes `ir`, `parse`, `emit_rust`, and `emit_c` modules, plus the `ffizz` module re-exporting them.
 
-## Test
+## License
 
-```sh
-zig build test
-```
+MIT. See [LICENSE](LICENSE).
