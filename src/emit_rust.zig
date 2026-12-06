@@ -44,7 +44,11 @@ fn writeDecl(w: *std.Io.Writer, decl: ir.Decl) !void {
             try w.writeAll(" {\n");
             for (record.fields) |field| {
                 try w.writeAll("    ");
-                if (!field.is_padding) try w.writeAll("pub ");
+                if (field.is_padding) {
+                    try w.writeAll("#[doc(hidden)] pub ");
+                } else {
+                    try w.writeAll("pub ");
+                }
                 try writeIdent(w, field.name);
                 try w.writeAll(": ");
                 try writeType(w, field.ty);
@@ -642,7 +646,7 @@ test "avoids newtype accessor name collisions" {
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get(") == null);
 }
 
-test "emits unnamed fields as private padding" {
+test "emits unnamed fields as hidden padding" {
     const parse = @import("parse.zig");
     const source =
         \\pub const padded = extern struct {
@@ -663,8 +667,8 @@ test "emits unnamed fields as private padding" {
     const module = try parse.parse(allocator, source);
     const rust = try emit(allocator, module);
 
-    try std.testing.expect(std.mem.indexOf(u8, rust, "    _ffizz_padding_0: u16,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rust, "pub _ffizz_padding_0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "#[doc(hidden)] pub _ffizz_padding_0: u16,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "    _ffizz_padding_0: u16,") == null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "fn _ffizz_padding_0(") == null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "set__ffizz_padding_0") == null);
 }
