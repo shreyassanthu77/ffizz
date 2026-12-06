@@ -130,6 +130,7 @@ union value {
 ## Supported
 
 - `extern struct`, `extern union`
+- unnamed `_: T` fields as padding (private in Rust, named `_ffizz_padding_N` in C)
 - file structs (top-level fields), named with `@This()` or the file stem
 - `packed struct` with integer, `bool`, integer-backed enum, and nested packed struct fields
 - `enum(c_int)`, `enum(u8)`, and other integer-backed enums

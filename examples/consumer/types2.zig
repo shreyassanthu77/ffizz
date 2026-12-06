@@ -2,6 +2,7 @@ pub const item = extern struct {
     id: u64,
     flags: u32,
     slot: index,
+    _: u16,
 };
 
 pub const status = enum(c_uint) {

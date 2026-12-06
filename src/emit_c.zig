@@ -715,3 +715,29 @@ test "emits non-exhaustive enum wrappers as typedefs" {
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef uint32_t index;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "enum index") == null);
 }
+
+test "emits unnamed fields as named padding" {
+    const parse = @import("parse.zig");
+    const source =
+        \\pub const padded = extern struct {
+        \\    a: u8,
+        \\    _: u16,
+        \\    b: u8,
+        \\};
+        \\pub const packed_padded = packed struct(u16) {
+        \\    a: u8,
+        \\    _: u4,
+        \\    b: u4,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    const c = try emit(allocator, module);
+
+    try std.testing.expect(std.mem.indexOf(u8, c, "uint16_t _ffizz_padding_0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "uint16_t _ffizz_padding_0 : 4;") != null);
+}

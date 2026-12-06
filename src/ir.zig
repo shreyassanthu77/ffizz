@@ -31,6 +31,7 @@ pub const RecordKind = enum {
 pub const Field = struct {
     name: []const u8,
     ty: Type,
+    is_padding: bool = false,
 };
 
 pub const PackedRecord = struct {
@@ -44,6 +45,7 @@ pub const PackedRecord = struct {
 pub const PackedField = struct {
     name: []const u8,
     ty: Type,
+    is_padding: bool = false,
     kind: PackedFieldKind = .unresolved,
     bit_offset: u16 = 0,
     bit_width: u16 = 0,

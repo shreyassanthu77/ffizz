@@ -102,6 +102,8 @@ pub fn parseNamed(
             }
         }
 
+        try assignPaddingNames(allocator, file_fields.items);
+
         try decls.insert(allocator, 0, .{ .record = .{
             .name = try parser.dupe(name),
             .kind = .struct_,
@@ -176,6 +178,34 @@ const Validator = struct {
     }
 };
 
+fn assignPaddingNames(allocator: std.mem.Allocator, fields: anytype) Error!void {
+    var next: usize = 0;
+    for (fields) |*field| {
+        if (!field.is_padding) continue;
+
+        while (true) : (next += 1) {
+            var buf: [64]u8 = undefined;
+            const candidate = std.fmt.bufPrint(
+                &buf,
+                "_ffizz_padding_{d}",
+                .{next},
+            ) catch unreachable;
+            if (fieldNameExists(fields, candidate)) continue;
+
+            field.name = try allocator.dupe(u8, candidate);
+            next += 1;
+            break;
+        }
+    }
+}
+
+fn fieldNameExists(fields: anytype, name: []const u8) bool {
+    for (fields) |field| {
+        if (std.mem.eql(u8, field.name, name)) return true;
+    }
+    return false;
+}
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     ast: *const Ast,
@@ -232,10 +262,13 @@ const Parser = struct {
             try fields.append(self.allocator, try self.parseField(cf));
         }
 
+        const owned = try fields.toOwnedSlice(self.allocator);
+        try assignPaddingNames(self.allocator, owned);
+
         return .{ .record = .{
             .name = try self.dupe(name),
             .kind = kind,
-            .fields = try fields.toOwnedSlice(self.allocator),
+            .fields = owned,
         } };
     }
 
@@ -253,6 +286,7 @@ const Parser = struct {
         return .{
             .name = try self.dupe(field_name),
             .ty = ty,
+            .is_padding = std.mem.eql(u8, field_name, "_"),
         };
     }
 
@@ -278,13 +312,17 @@ const Parser = struct {
             try fields.append(self.allocator, .{
                 .name = try self.dupe(field_name),
                 .ty = try self.parseType(type_node),
+                .is_padding = std.mem.eql(u8, field_name, "_"),
             });
         }
+
+        const owned = try fields.toOwnedSlice(self.allocator);
+        try assignPaddingNames(self.allocator, owned);
 
         return .{ .packed_record = .{
             .name = try self.dupe(name),
             .explicit_backing = explicit_backing,
-            .fields = try fields.toOwnedSlice(self.allocator),
+            .fields = owned,
         } };
     }
 
@@ -994,4 +1032,35 @@ test "rejects references to private declarations" {
         error.UnknownType,
         parse(arena.allocator(), source),
     );
+}
+
+test "names unnamed fields as padding" {
+    const source =
+        \\pub const padded = extern struct {
+        \\    _: u8,
+        \\    _ffizz_padding_0: u32,
+        \\};
+        \\pub const packed_padded = packed struct(u8) {
+        \\    a: bool,
+        \\    _: u3,
+        \\    b: u4,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse(allocator, source);
+    try std.testing.expectEqual(@as(usize, 2), module.decls.len);
+
+    const padded = module.decls[0].record;
+    try std.testing.expect(padded.fields[0].is_padding);
+    try std.testing.expectEqualStrings("_ffizz_padding_1", padded.fields[0].name);
+    try std.testing.expect(!padded.fields[1].is_padding);
+    try std.testing.expectEqualStrings("_ffizz_padding_0", padded.fields[1].name);
+
+    const packed_padded = module.decls[1].packed_record;
+    try std.testing.expect(packed_padded.fields[1].is_padding);
+    try std.testing.expectEqualStrings("_ffizz_padding_0", packed_padded.fields[1].name);
 }

@@ -43,7 +43,8 @@ fn writeDecl(w: *std.Io.Writer, decl: ir.Decl) !void {
             try writeIdent(w, record.name);
             try w.writeAll(" {\n");
             for (record.fields) |field| {
-                try w.writeAll("    pub ");
+                try w.writeAll("    ");
+                if (!field.is_padding) try w.writeAll("pub ");
                 try writeIdent(w, field.name);
                 try w.writeAll(": ");
                 try writeType(w, field.ty);
@@ -90,6 +91,7 @@ fn writePacked(w: *std.Io.Writer, record: ir.PackedRecord) !void {
     try w.writeAll(" {\n        self.bits\n    }\n");
 
     for (record.fields) |field| {
+        if (field.is_padding) continue;
         try writePackedGetter(w, record, field, bare);
         try writePackedSetter(w, record, field);
         try writePackedBuilder(w, field);
@@ -240,6 +242,7 @@ fn writePackedBuilder(w: *std.Io.Writer, field: ir.PackedField) !void {
 
 fn useBareGetters(record: ir.PackedRecord) bool {
     for (record.fields) |field| {
+        if (field.is_padding) continue;
         if (isRustKeyword(field.name) or
             std.mem.eql(u8, field.name, "new") or
             std.mem.eql(u8, field.name, "from_bits") or
@@ -251,6 +254,7 @@ fn useBareGetters(record: ir.PackedRecord) bool {
         }
 
         for (record.fields) |other| {
+            if (other.is_padding) continue;
             if (std.mem.eql(u8, other.name, field.name)) continue;
             if (hasPrefixedName(field.name, "set_", other.name) or
                 hasPrefixedName(field.name, "with_", other.name))
@@ -636,4 +640,31 @@ test "avoids newtype accessor name collisions" {
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const get: Self = Self(1);") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn new(") == null);
     try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get(") == null);
+}
+
+test "emits unnamed fields as private padding" {
+    const parse = @import("parse.zig");
+    const source =
+        \\pub const padded = extern struct {
+        \\    a: u8,
+        \\    _: u16,
+        \\    b: u8,
+        \\};
+        \\pub const packed_padded = packed struct(u16) {
+        \\    a: u8,
+        \\    _: u8,
+        \\};
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const module = try parse.parse(allocator, source);
+    const rust = try emit(allocator, module);
+
+    try std.testing.expect(std.mem.indexOf(u8, rust, "    _ffizz_padding_0: u16,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub _ffizz_padding_0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "fn _ffizz_padding_0(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "set__ffizz_padding_0") == null);
 }
