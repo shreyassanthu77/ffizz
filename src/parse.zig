@@ -15,6 +15,8 @@ pub const Error = error{
     EnumNeedsExplicitTagType,
     EnumBackingMustBeInt,
     UnsupportedEnumValue,
+    InvalidNaming,
+    DuplicateVariantName,
     UnsupportedContainer,
     OptionalNonPointer,
     BadPtrType,
@@ -56,11 +58,27 @@ pub fn parseNamed(
 
     if (ast.errors.len != 0) return error.ParseFailed;
 
-    const parser: Parser = .{
+    var parser: Parser = .{
         .allocator = allocator,
         .ast = &ast,
         .source = source,
     };
+    const options = try parser.readNaming(struct {
+        c_type_macro: []const u8 = "",
+        imports: []const Import = &.{},
+    }, ast.rootDecls());
+    try validateIdentifier(options.c_type_macro);
+    for (options.imports) |imp| {
+        if (imp.zig.len == 0 or imp.c_macro.len == 0) return error.InvalidNaming;
+        try validateIdentifier(imp.zig);
+        try validateIdentifier(imp.c_macro);
+        var parts = std.mem.splitSequence(u8, imp.rust_path, "::");
+        while (parts.next()) |part| {
+            if (part.len == 0) return error.InvalidNaming;
+            try validateIdentifier(part);
+        }
+    }
+    parser.imports = options.imports;
 
     var decls: std.ArrayList(ir.Decl) = .empty;
     errdefer decls.deinit(allocator);
@@ -69,6 +87,7 @@ pub fn parseNamed(
     errdefer file_fields.deinit(allocator);
 
     var file_name: ?[]const u8 = null;
+    var file_docs: ir.Docs = .{};
 
     for (ast.rootDecls()) |decl| {
         if (ast.fullContainerField(decl)) |cf| {
@@ -86,10 +105,15 @@ pub fn parseNamed(
 
         if (isThis(&ast, init)) {
             file_name = name;
+            file_docs = try parser.docsBefore(vd.firstToken());
             continue;
         }
 
-        try decls.append(allocator, try parser.parseDecl(name, init));
+        var parsed = try parser.parseDecl(name, init);
+        switch (parsed) {
+            inline else => |*d| d.docs = try parser.docsBefore(vd.firstToken()),
+        }
+        try decls.append(allocator, parsed);
     }
 
     if (file_fields.items.len != 0) {
@@ -105,6 +129,7 @@ pub fn parseNamed(
         try assignPaddingNames(allocator, file_fields.items);
 
         try decls.insert(allocator, 0, .{ .record = .{
+            .docs = file_docs,
             .name = try parser.dupe(name),
             .kind = .struct_,
             .fields = try file_fields.toOwnedSlice(allocator),
@@ -114,7 +139,14 @@ pub fn parseNamed(
     const owned = try decls.toOwnedSlice(allocator);
     try resolvePackedRecords(allocator, owned);
     try validateTypes(allocator, owned);
-    return .{ .decls = owned };
+    return .{ .docs = try parser.docLines(0, .container_doc_comment), .decls = owned, .c_type_macro = options.c_type_macro };
+}
+
+fn validateIdentifier(name: []const u8) Error!void {
+    if (name.len != 0 and std.ascii.isDigit(name[0])) return error.InvalidNaming;
+    for (name) |ch| {
+        if (ch != '_' and !std.ascii.isAlphanumeric(ch)) return error.InvalidNaming;
+    }
 }
 
 fn isThis(ast: *const Ast, node: Ast.Node.Index) bool {
@@ -206,10 +238,35 @@ fn fieldNameExists(fields: anytype, name: []const u8) bool {
     return false;
 }
 
+const Import = struct {
+    zig: []const u8,
+    c_macro: []const u8,
+    rust_path: []const u8,
+};
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     ast: *const Ast,
     source: []const u8,
+    imports: []const Import = &.{},
+
+    fn docsBefore(self: Parser, token: Ast.TokenIndex) Error!ir.Docs {
+        var first = token;
+        while (first > 0 and self.ast.tokenTag(first - 1) == .doc_comment) first -= 1;
+        return self.docLines(first, .doc_comment);
+    }
+
+    fn docLines(self: Parser, first: Ast.TokenIndex, tag: std.zig.Token.Tag) Error!ir.Docs {
+        var end = first;
+        while (self.ast.tokenTag(end) == tag) end += 1;
+        if (end == first) return .{};
+        const lines = try self.allocator.alloc([]const u8, end - first);
+        for (lines, first..) |*line, i| {
+            const text = self.ast.tokenSlice(@intCast(i));
+            line.* = try self.dupe(std.mem.trimEnd(u8, text, "\r"));
+        }
+        return .{ .lines = lines };
+    }
 
     fn parseDecl(self: Parser, name: []const u8, node: Ast.Node.Index) Error!ir.Decl {
         var buf: [2]Ast.Node.Index = undefined;
@@ -284,6 +341,7 @@ const Parser = struct {
         }
 
         return .{
+            .docs = try self.docsBefore(cf.firstToken()),
             .name = try self.dupe(field_name),
             .ty = ty,
             .is_padding = std.mem.eql(u8, field_name, "_"),
@@ -310,6 +368,7 @@ const Parser = struct {
             const field_name = plainIdent(self.ast.tokenSlice(cf.ast.main_token));
             const type_node = cf.ast.type_expr.unwrap() orelse return error.TupleField;
             try fields.append(self.allocator, .{
+                .docs = try self.docsBefore(cf.firstToken()),
                 .name = try self.dupe(field_name),
                 .ty = try self.parseType(type_node),
                 .is_padding = std.mem.eql(u8, field_name, "_"),
@@ -326,6 +385,15 @@ const Parser = struct {
         } };
     }
 
+    const EnumNaming = struct {
+        const Case = enum { preserve, upper, pascal };
+
+        c_macro: []const u8 = "",
+        c_case: Case = .preserve,
+        rust_case: Case = .preserve,
+        rust_try_from: bool = false,
+    };
+
     fn parseEnum(self: Parser, name: []const u8, cd: Ast.full.ContainerDecl) Error!ir.Decl {
         const arg = cd.ast.arg.unwrap() orelse return error.EnumNeedsExplicitTagType;
         const backing = try self.parseType(arg);
@@ -341,6 +409,13 @@ const Parser = struct {
         var variants: std.ArrayList(ir.Variant) = .empty;
         errdefer variants.deinit(self.allocator);
 
+        const naming = try self.readNaming(EnumNaming, cd.ast.members);
+        try validateIdentifier(naming.c_macro);
+        var c_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer c_names.deinit(self.allocator);
+        var rust_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer rust_names.deinit(self.allocator);
+
         var value: i128 = 0;
         var non_exhaustive = false;
         for (cd.ast.members) |member| {
@@ -355,24 +430,103 @@ const Parser = struct {
                 value = std.fmt.parseInt(i128, self.nodeText(explicit), 0) catch
                     return error.UnsupportedEnumValue;
             }
+            const zig_name = try self.dupe(variant_name);
+            const c_name = try self.variantName(zig_name, naming.c_case);
+            const rust_name = try self.variantName(zig_name, naming.rust_case);
+            if (naming.c_case != .preserve and (try c_names.getOrPut(self.allocator, c_name)).found_existing)
+                return error.DuplicateVariantName;
+            if (naming.rust_case != .preserve and (try rust_names.getOrPut(self.allocator, rust_name)).found_existing)
+                return error.DuplicateVariantName;
+            if (naming.rust_case == .pascal and std.mem.eql(u8, rust_name, "Self"))
+                return error.InvalidNaming;
             try variants.append(self.allocator, .{
-                .name = try self.dupe(variant_name),
+                .docs = try self.docsBefore(cf.firstToken()),
+                .name = zig_name,
+                .c_name = c_name,
+                .rust_name = rust_name,
                 .value = value,
             });
             value += 1;
         }
 
+        if (non_exhaustive and naming.rust_try_from) return error.InvalidNaming;
         return .{ .enumeration = .{
             .name = try self.dupe(name),
+            .c_macro = naming.c_macro,
             .backing = backing,
             .variants = try variants.toOwnedSlice(self.allocator),
             .non_exhaustive = non_exhaustive,
+            .rust_try_from = naming.rust_try_from,
         } };
+    }
+
+    /// Read `const ffizz = .{ ... };` as data, without executing Zig.
+    fn readNaming(self: Parser, comptime Options: type, members: []const Ast.Node.Index) Error!Options {
+        for (members) |member| {
+            const vd = self.ast.fullVarDecl(member) orelse continue;
+            if (!std.mem.eql(u8, self.ast.tokenSlice(vd.ast.mut_token + 1), "ffizz")) continue;
+            const init = vd.ast.init_node.unwrap() orelse continue;
+            // Leave unrelated declarations, e.g. `const ffizz = @import("ffizz")`, alone.
+            var buf: [2]Ast.Node.Index = undefined;
+            if (self.ast.fullStructInit(&buf, init) == null) continue;
+            const source = try self.allocator.dupeSentinel(u8, self.nodeText(init), 0);
+            defer self.allocator.free(source);
+            var diagnostics: std.zon.parse.Diagnostics = undefined;
+            return std.zon.parse.fromSlice(Options, .{
+                .gpa = self.allocator,
+                .arena = self.allocator,
+                .source = source,
+                .diagnostics = &diagnostics,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ParseZon => return error.InvalidNaming,
+            };
+        }
+        return .{};
+    }
+
+    fn variantName(self: Parser, name: []const u8, case: EnumNaming.Case) Error![]const u8 {
+        if (case == .preserve) return name;
+        const buf = try self.allocator.alloc(u8, name.len);
+        var len: usize = 0;
+        var first = true;
+        for (name) |ch| {
+            if (case == .pascal and ch == '_') {
+                first = true;
+                continue;
+            }
+            buf[len] = switch (case) {
+                .preserve => unreachable,
+                .upper => std.ascii.toUpper(ch),
+                .pascal => if (first) std.ascii.toUpper(ch) else ch,
+            };
+            len += 1;
+            first = false;
+        }
+        if (len == 0) return error.InvalidNaming;
+        try validateIdentifier(buf[0..len]);
+        return buf[0..len];
     }
 
     fn parseType(self: Parser, node: Ast.Node.Index) Error!ir.Type {
         switch (self.ast.nodeTag(node)) {
             .identifier => return self.parseNamedType(self.ast.tokenSlice(self.ast.nodeMainToken(node))),
+            .field_access => {
+                const lhs, const field = self.ast.nodeData(node).node_and_token;
+                if (self.ast.nodeTag(lhs) != .identifier) return error.UnsupportedType;
+                const namespace = self.nodeText(lhs);
+                for (self.imports) |imp| {
+                    if (!std.mem.eql(u8, imp.zig, namespace)) continue;
+                    const name = plainIdent(self.ast.tokenSlice(field));
+                    try validateIdentifier(name);
+                    return .{ .external = .{
+                        .name = try self.dupe(name),
+                        .c_macro = imp.c_macro,
+                        .rust_path = imp.rust_path,
+                    } };
+                }
+                return error.UnknownType;
+            },
             .optional_type => {
                 const child = self.ast.nodeData(node).node;
                 var ty = try self.parseType(child);

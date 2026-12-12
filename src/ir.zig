@@ -1,7 +1,22 @@
 const std = @import("std");
 
+/// Doc tokens owned by the parse arena, including the `///` or `//!` marker.
+pub const Docs = struct {
+    lines: []const []const u8 = &.{},
+
+    pub fn write(self: Docs, w: *std.Io.Writer, indent: []const u8) !void {
+        for (self.lines) |line| {
+            try w.writeAll(indent);
+            try w.writeAll(line);
+            try w.writeByte('\n');
+        }
+    }
+};
+
 pub const Module = struct {
+    docs: Docs = .{},
     decls: []const Decl,
+    c_type_macro: []const u8 = "",
 };
 
 pub const Decl = union(enum) {
@@ -13,11 +28,13 @@ pub const Decl = union(enum) {
 };
 
 pub const Alias = struct {
+    docs: Docs = .{},
     name: []const u8,
     target: Type,
 };
 
 pub const Record = struct {
+    docs: Docs = .{},
     name: []const u8,
     kind: RecordKind,
     fields: []const Field,
@@ -29,12 +46,14 @@ pub const RecordKind = enum {
 };
 
 pub const Field = struct {
+    docs: Docs = .{},
     name: []const u8,
     ty: Type,
     is_padding: bool = false,
 };
 
 pub const PackedRecord = struct {
+    docs: Docs = .{},
     name: []const u8,
     explicit_backing: ?Type,
     fields: []PackedField,
@@ -43,6 +62,7 @@ pub const PackedRecord = struct {
 };
 
 pub const PackedField = struct {
+    docs: Docs = .{},
     name: []const u8,
     ty: Type,
     is_padding: bool = false,
@@ -73,18 +93,26 @@ pub const PackedNested = struct {
 };
 
 pub const Enumeration = struct {
+    docs: Docs = .{},
     name: []const u8,
+    c_macro: []const u8 = "",
     backing: Type,
     variants: []const Variant,
     non_exhaustive: bool = false,
+    rust_try_from: bool = false,
 };
 
 pub const Variant = struct {
+    docs: Docs = .{},
+    /// Original Zig spelling, independent of the output language.
     name: []const u8,
+    c_name: []const u8,
+    rust_name: []const u8,
     value: i128,
 };
 
 pub const Opaque = struct {
+    docs: Docs = .{},
     name: []const u8,
 };
 
@@ -98,6 +126,7 @@ pub const Type = union(enum) {
     ptr: Ptr,
     array: Array,
     named: []const u8,
+    external: struct { name: []const u8, c_macro: []const u8, rust_path: []const u8 },
     fn_ptr: Fn,
 };
 

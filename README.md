@@ -157,7 +157,56 @@ Non-null pointers use `NonNull<T>`:
 
 C output targets C23. It uses fixed underlying enum types and forward typedefs so self-referential structs work.
 
-Only `pub` root declarations are emitted. Inside structs, unions, packed structs, and enums, only fields and enum variants are read; other declarations are skipped. Any named type that is not declared in the same file is rejected rather than emitted as-is.
+Only `pub` root declarations are emitted. Inside containers, ffizz reads fields, enum variants and the optional configuration below. File-level `//!` and attached `///` doc comments are copied into Rust and C, including comments on fields and enum variants. Rust packed-field docs appear on the generated getter. Ordinary `//` comments are skipped.
+
+### Referencing types from other bindings
+
+Map a Zig namespace to an existing Rust path and a C naming macro to reuse types instead of defining them twice:
+
+```zig
+const ast = @import("ast.zig");
+const ffizz = .{
+    .imports = .{.{ .zig = "ast", .rust_path = "other::ast", .c_macro = "AST_TYPE" }},
+};
+
+pub const Data = extern union {
+    op: ast.Operator,
+    raw: u8,
+};
+```
+
+The Rust field uses `other::ast::Operator` and C uses `AST_TYPE(Operator)`. Include the external C definitions and define `AST_TYPE` before including the generated header. ffizz does not load the imported file or verify its ABI. Unknown namespaces and undeclared local type names are rejected.
+
+### Type and enum naming
+
+Set `c_type_macro` at file scope to wrap C type declarations and references, including aliases, pointers and callbacks. Use `c_macro` inside an enum to wrap its enumerators. C users can then choose their own prefixes at include time.
+
+```zig
+const ffizz = .{ .c_type_macro = "AST_TYPE" };
+
+pub const NodeTag = enum(u16) {
+    binary_expression,
+    call_expression,
+
+    const ffizz = .{
+        .c_macro = "AST_TAG",
+        .c_case = .upper,
+        .rust_case = .pascal,
+    };
+};
+```
+
+```c
+#define AST_TYPE(name) Ast##name
+#define AST_TAG(name) AST_##name
+#include "types.h"
+```
+
+This gives C `AstNodeTag` and `AST_BINARY_EXPRESSION`, Rust `NodeTag::BinaryExpression`, and Zig `NodeTag.binary_expression`. If the consumer omits a configured macro, the header defines it as the identity function. Fields are never prefixed. Rust path keywords such as `super` and C++ keywords such as `class` get a trailing underscore in those languages. C keeps the original member names.
+
+All fields are optional. Both case settings accept `.preserve` (default), `.upper` (uppercase in place), or `.pascal` (capitalize underscore-separated words and remove underscores). Case conversion runs before the C macro. The initializer must be a ZON literal. Names that collide after conversion within an enum are rejected.
+
+For exhaustive enums, set `.rust_try_from = true` in the enum's `ffizz` options to generate `TryFrom` for the backing integer. For example, `NodeTag::try_from(0u16)` returns `Ok(NodeTag::BinaryExpression)` and unrecognized integers are returned as `Err(value)`.
 
 A non-exhaustive enum is a transparent Rust newtype:
 

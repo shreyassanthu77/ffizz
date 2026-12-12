@@ -120,6 +120,198 @@ test "parse and emit" {
     _ = parsed.module;
 }
 
+test "doc comments follow declarations and members in both outputs" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\//! A file-level note.
+        \\// Internal implementation note.
+        \\/// Shared payload.
+        \\///
+        \\/// Check the tag first.
+        \\pub const Data = extern union {
+        \\    /// A flag.
+        \\    flag: bool,
+        \\    number: u8,
+        \\};
+        \\/// Syntax kind.
+        \\pub const Tag = enum(u8) {
+        \\    /// Numeric payload.
+        \\    number,
+        \\    const ffizz = .{ .rust_case = .pascal };
+        \\};
+        \\pub const Flags = packed struct(u8) {
+        \\    /// First bit.
+        \\    first: bool,
+        \\    _: u7,
+        \\};
+        \\/// An index.
+        \\pub const Index = u32;
+        \\/// A handle.
+        \\pub const Handle = opaque {};
+    );
+    defer parsed.deinit();
+    inline for ([_]Output{ .rust, .c }) |output| {
+        const text = try parsed.emit(gpa, output);
+        defer gpa.free(text);
+        for ([_][]const u8{
+            "//! A file-level note.",
+            "/// Shared payload.\n///\n/// Check the tag first.",
+            "/// Syntax kind.",
+            "/// An index.",
+            "/// A handle.",
+            if (output == .rust) "/// A flag.\n    pub flag: bool" else "/// A flag.\n    bool flag;",
+            if (output == .rust) "/// Numeric payload.\n    Number = 0" else "/// Numeric payload.\n    number = 0",
+            if (output == .rust) "/// First bit.\n    #[inline]\n    pub const fn first" else "/// First bit.\n    uint8_t first : 1;",
+        }) |expected| try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Internal implementation note") == null);
+    }
+}
+
+test "reserved member names stay usable across languages" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\pub const Data = extern union { super: u8, class: u8, @"type": u8 };
+    );
+    defer parsed.deinit();
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub super_: u8,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub r#type: u8,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "#ifdef __cplusplus\n    uint8_t class_;\n#else\n    uint8_t class;\n#endif") != null);
+}
+
+test "imported payload types use their own namespace" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\const ffizz = .{
+        \\    .c_type_macro = "LOCAL",
+        \\    .imports = .{.{ .zig = "ast", .rust_path = "other::ast", .c_macro = "AST" }},
+        \\};
+        \\pub const Data = extern union { op: ast.Operator, raw: u8 };
+    );
+    defer parsed.deinit();
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    try std.testing.expect(std.mem.indexOf(u8, c, "union LOCAL(Data) {\n    AST(Operator) op;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub op: other::ast::Operator") != null);
+    try std.testing.expectError(error.UnknownType, parse(gpa,
+        \\pub const Data = extern union { op: unknown.Operator };
+    ));
+}
+
+test "C naming macros cover named references without changing Rust or field names" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\const ffizz = .{ .c_type_macro = "API_TYPE" };
+        \\pub const Node = extern struct {
+        \\    next: ?*Node,
+        \\    items: [3]Tag,
+        \\    cb: Callback,
+        \\    flags: Flags,
+        \\};
+        \\pub const Tag = enum(u8) {
+        \\    item,
+        \\    const ffizz = .{ .c_macro = "API_TAG" };
+        \\};
+        \\pub const Handle = opaque {};
+        \\pub const Callback = *const fn (*const Handle) callconv(.c) Tag;
+        \\pub const Flags = packed struct(u8) { kind: Tag };
+    );
+    defer parsed.deinit();
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
+    for ([_][]const u8{
+        "#ifndef API_TYPE\n#define API_TYPE(name) name\n#endif",
+        "#ifndef API_TAG\n#define API_TAG(name) name\n#endif",
+        "typedef struct API_TYPE(Node) API_TYPE(Node);",
+        "API_TYPE(Node) *next;",
+        "API_TYPE(Tag) items[3];",
+        "API_TYPE(Callback) cb;",
+        "API_TYPE(Flags) flags;",
+        "API_TYPE(Tag) kind;",
+        "API_TAG(item) = 0,",
+        "typedef API_TYPE(Tag) (*API_TYPE(Callback))(const API_TYPE(Handle) *);",
+    }) |expected| try std.testing.expect(std.mem.indexOf(u8, c, expected) != null);
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "API_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub struct Node") != null);
+}
+
+test "per-enum naming keeps Zig names, values and Rust newtype helpers" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\pub const Tag = enum(u16) {
+        \\    binary_expression = 7, new, get, _,
+        \\    const ffizz = .{ .c_macro = "AST_TAG", .c_case = .upper, .rust_case = .pascal };
+        \\};
+        \\pub const Other = enum(u8) {
+        \\    binary_expression,
+        \\    const ffizz = .{ .c_macro = "OTHER", .rust_case = .pascal };
+        \\};
+        \\pub const Plain = enum(u8) { as_written };
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("binary_expression", parsed.module.decls[0].enumeration.variants[0].name);
+
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
+    try std.testing.expect(std.mem.indexOf(u8, c, "AST_TAG(BINARY_EXPRESSION) = 7,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "OTHER(binary_expression) = 0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "as_written = 0,") != null);
+
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const BinaryExpression: Self = Self(7);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn new(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub const fn get(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "BinaryExpression = 0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "as_written = 0,") != null);
+}
+
+test "checked Rust enum conversion uses explicit values and renamed variants" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\pub const Tag = enum(i16) {
+        \\    @"error" = -1, binary_expression = 24,
+        \\    const ffizz = .{ .rust_case = .pascal, .rust_try_from = true };
+        \\};
+    );
+    defer parsed.deinit();
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    for ([_][]const u8{
+        "pub enum Tag {",
+        "impl core::convert::TryFrom<i16> for Tag",
+        "-1 => Ok(Self::Error),",
+        "24 => Ok(Self::BinaryExpression),",
+        "_ => Err(value),",
+    }) |expected| try std.testing.expect(std.mem.indexOf(u8, rust, expected) != null);
+}
+
+test "reject invalid enum options and ambiguous output names" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.InvalidNaming, parse(gpa,
+        \\pub const Tag = enum(u8) { x, _, const ffizz = .{ .rust_try_from = true }; };
+    ));
+    try std.testing.expectError(error.InvalidNaming, parse(gpa,
+        \\pub const Tag = enum(u8) { x, const ffizz = .{ .c_macro = "bad-" }; };
+    ));
+    try std.testing.expectError(error.InvalidNaming, parse(gpa,
+        \\pub const Tag = enum(u8) { x, const ffizz = .{ .typo = true }; };
+    ));
+    try std.testing.expectError(error.DuplicateVariantName, parse(gpa,
+        \\pub const Tag = enum(u8) { a, A, const ffizz = .{ .c_case = .upper }; };
+    ));
+    try std.testing.expectError(error.DuplicateVariantName, parse(gpa,
+        \\pub const Tag = enum(u8) { a_b, a__b, const ffizz = .{ .rust_case = .pascal }; };
+    ));
+}
+
 test "parseFile falls back to the file stem" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
