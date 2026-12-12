@@ -177,6 +177,28 @@ pub const Data = extern union {
 
 The Rust field uses `other::ast::Operator` and C uses `AST_TYPE(Operator)`. Include the external C definitions and define `AST_TYPE` before including the generated header. ffizz does not load the imported file or verify its ABI. Unknown namespaces and undeclared local type names are rejected.
 
+### Generating a single C header
+
+Use `c_preamble` for includes and macros, and `c_epilogue` for functions that use the generated types. Both are file-level string literals, copied only into the C header.
+
+```zig
+const ffizz = .{
+    .c_type_macro = "API_TYPE",
+    .c_macro_defaults = false,
+    .c_preamble =
+        \\#include "base.h"
+        \\#ifndef API_TYPE
+        \\#define API_TYPE(name) My##name
+        \\#endif
+    ,
+    .c_epilogue = "void consume(API_TYPE(Item) item);",
+};
+
+pub const Item = extern struct { id: u32 };
+```
+
+The preamble follows the standard includes and precedes all forward declarations. Set `c_macro_defaults = false` when the preamble supplies its own type and enumerator macros. This skips the default identity definitions and keeps the macro calls in the generated types.
+
 ### Type and enum naming
 
 Set `c_type_macro` at file scope to wrap C type declarations and references, including aliases, pointers and callbacks. Use `c_macro` inside an enum to wrap its enumerators. C users can then choose their own prefixes at include time.

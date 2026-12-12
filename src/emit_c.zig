@@ -26,13 +26,19 @@ pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, input: ir.Module) 
         \\
     );
 
-    var macros: std.StringHashMapUnmanaged(void) = .empty;
-    try writeNameMacro(w, input.c_type_macro);
-    for (module.decls) |decl| {
-        if (decl != .enumeration) continue;
-        const macro = decl.enumeration.c_macro;
-        if (macro.len == 0 or std.mem.eql(u8, macro, input.c_type_macro)) continue;
-        if (!(try macros.getOrPut(arena.allocator(), macro)).found_existing) try writeNameMacro(w, macro);
+    if (input.c_preamble.len != 0) {
+        try writeSnippet(w, input.c_preamble);
+        try w.writeByte('\n');
+    }
+    if (input.c_macro_defaults) {
+        var macros: std.StringHashMapUnmanaged(void) = .empty;
+        try writeNameMacro(w, input.c_type_macro);
+        for (module.decls) |decl| {
+            if (decl != .enumeration) continue;
+            const macro = decl.enumeration.c_macro;
+            if (macro.len == 0 or std.mem.eql(u8, macro, input.c_type_macro)) continue;
+            if (!(try macros.getOrPut(arena.allocator(), macro)).found_existing) try writeNameMacro(w, macro);
+        }
     }
 
     for (module.decls) |decl| {
@@ -46,7 +52,12 @@ pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, input: ir.Module) 
     try w.writeAll("\n");
 
     try writeDefinitions(allocator, w, module);
-    try w.writeAll("\n");
+    try writeSnippet(w, input.c_epilogue);
+}
+
+fn writeSnippet(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeAll(text);
+    if (!std.mem.endsWith(u8, text, "\n")) try w.writeByte('\n');
 }
 
 fn writeNameMacro(w: *std.Io.Writer, macro: []const u8) !void {

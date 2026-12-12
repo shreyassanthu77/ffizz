@@ -63,8 +63,11 @@ pub fn parseNamed(
         .ast = &ast,
         .source = source,
     };
-    const options = try parser.readNaming(struct {
+    const options = try parser.readOptions(struct {
         c_type_macro: []const u8 = "",
+        c_preamble: []const u8 = "",
+        c_epilogue: []const u8 = "",
+        c_macro_defaults: bool = true,
         imports: []const Import = &.{},
     }, ast.rootDecls());
     try validateIdentifier(options.c_type_macro);
@@ -139,7 +142,14 @@ pub fn parseNamed(
     const owned = try decls.toOwnedSlice(allocator);
     try resolvePackedRecords(allocator, owned);
     try validateTypes(allocator, owned);
-    return .{ .docs = try parser.docLines(0, .container_doc_comment), .decls = owned, .c_type_macro = options.c_type_macro };
+    return .{
+        .docs = try parser.docLines(0, .container_doc_comment),
+        .decls = owned,
+        .c_type_macro = options.c_type_macro,
+        .c_preamble = options.c_preamble,
+        .c_epilogue = options.c_epilogue,
+        .c_macro_defaults = options.c_macro_defaults,
+    };
 }
 
 fn validateIdentifier(name: []const u8) Error!void {
@@ -409,7 +419,7 @@ const Parser = struct {
         var variants: std.ArrayList(ir.Variant) = .empty;
         errdefer variants.deinit(self.allocator);
 
-        const naming = try self.readNaming(EnumNaming, cd.ast.members);
+        const naming = try self.readOptions(EnumNaming, cd.ast.members);
         try validateIdentifier(naming.c_macro);
         var c_names: std.StringHashMapUnmanaged(void) = .empty;
         defer c_names.deinit(self.allocator);
@@ -461,7 +471,7 @@ const Parser = struct {
     }
 
     /// Read `const ffizz = .{ ... };` as data, without executing Zig.
-    fn readNaming(self: Parser, comptime Options: type, members: []const Ast.Node.Index) Error!Options {
+    fn readOptions(self: Parser, comptime Options: type, members: []const Ast.Node.Index) Error!Options {
         for (members) |member| {
             const vd = self.ast.fullVarDecl(member) orelse continue;
             if (!std.mem.eql(u8, self.ast.tokenSlice(vd.ast.mut_token + 1), "ffizz")) continue;

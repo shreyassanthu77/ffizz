@@ -203,6 +203,32 @@ test "imported payload types use their own namespace" {
     ));
 }
 
+test "C preamble and epilogue surround the types without changing Rust" {
+    const gpa = std.testing.allocator;
+    var parsed = try parse(gpa,
+        \\const ffizz = .{
+        \\    .c_type_macro = "API",
+        \\    .c_macro_defaults = false,
+        \\    .c_preamble =
+        \\        \\#include "base.h"
+        \\        \\#define API(name) My##name
+        \\    ,
+        \\    .c_epilogue = "void consume(API(Item) item);\n",
+        \\};
+        \\pub const Item = extern struct { id: u32 };
+    );
+    defer parsed.deinit();
+    const c = try parsed.emit(gpa, .c);
+    defer gpa.free(c);
+    try std.testing.expect(std.mem.indexOf(u8, c, "#include \"base.h\"\n#define API(name) My##name\n\ntypedef struct API(Item)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, c, "};\n\nvoid consume(API(Item) item);\n"));
+    const rust = try parsed.emit(gpa, .rust);
+    defer gpa.free(rust);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "pub struct Item") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "base.h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust, "consume") == null);
+}
+
 test "C naming macros cover named references without changing Rust or field names" {
     const gpa = std.testing.allocator;
     var parsed = try parse(gpa,

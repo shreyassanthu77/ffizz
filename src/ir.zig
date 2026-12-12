@@ -17,6 +17,9 @@ pub const Module = struct {
     docs: Docs = .{},
     decls: []const Decl,
     c_type_macro: []const u8 = "",
+    c_preamble: []const u8 = "",
+    c_epilogue: []const u8 = "",
+    c_macro_defaults: bool = true,
 };
 
 pub const Decl = union(enum) {
