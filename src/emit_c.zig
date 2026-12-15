@@ -41,6 +41,45 @@ pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, input: ir.Module) 
         }
     }
 
+    var has_enums = false;
+    var has_packed = false;
+    for (module.decls) |decl| {
+        switch (decl) {
+            .enumeration => |e| if (!(e.non_exhaustive and e.variants.len == 0)) {
+                has_enums = true;
+            },
+            .packed_record => has_packed = true,
+            else => {},
+        }
+    }
+
+    if (has_enums) {
+        try w.writeAll(
+            \\#if (defined(__cplusplus) && __cplusplus >= 201103L) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+            \\#define _FFIZZ_ENUM_FWD(name, backing) enum name : backing; typedef enum name name
+            \\#define _FFIZZ_ENUM_BEGIN(name, backing) enum name : backing
+            \\#else
+            \\#define _FFIZZ_ENUM_FWD(name, backing) typedef backing name
+            \\#define _FFIZZ_ENUM_BEGIN(name, backing) enum
+            \\#endif
+            \\
+            \\
+        );
+    }
+    if (has_packed) {
+        try w.writeAll(
+            \\#ifdef __cplusplus
+            \\#define _FFIZZ_STATIC_ASSERT static_assert
+            \\#define _FFIZZ_ALIGNOF alignof
+            \\#else
+            \\#define _FFIZZ_STATIC_ASSERT _Static_assert
+            \\#define _FFIZZ_ALIGNOF _Alignof
+            \\#endif
+            \\
+            \\
+        );
+    }
+
     for (module.decls) |decl| {
         try writeForward(w, decl);
     }
@@ -52,6 +91,17 @@ pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, input: ir.Module) 
     try w.writeAll("\n");
 
     try writeDefinitions(allocator, w, module);
+
+    if (has_enums) {
+        try w.writeAll("#undef _FFIZZ_ENUM_FWD\n#undef _FFIZZ_ENUM_BEGIN\n");
+    }
+    if (has_packed) {
+        try w.writeAll("#undef _FFIZZ_STATIC_ASSERT\n#undef _FFIZZ_ALIGNOF\n");
+    }
+    if ((has_enums or has_packed) and input.c_epilogue.len != 0) {
+        try w.writeByte('\n');
+    }
+
     try writeSnippet(w, input.c_epilogue);
 }
 
@@ -128,9 +178,9 @@ fn writeForward(w: *std.Io.Writer, decl: ir.Decl) !void {
                 try writeCType(w, enumeration.backing);
                 try w.print(" {s};\n", .{enumeration.name});
             } else {
-                try w.print("enum {s} : ", .{enumeration.name});
+                try w.print("_FFIZZ_ENUM_FWD({s}, ", .{enumeration.name});
                 try writeCType(w, enumeration.backing);
-                try w.print(";\ntypedef enum {s} {s};\n", .{ enumeration.name, enumeration.name });
+                try w.writeAll(");\n");
             }
         },
         .packed_record => |record| {
@@ -416,11 +466,11 @@ fn writePackedBitfields(w: *std.Io.Writer, record: ir.PackedRecord) !void {
 fn writePackedAsserts(w: *std.Io.Writer, record: ir.PackedRecord) !void {
     const storage_bits = storageBits(record.backing.bits);
     try w.print(
-        "_Static_assert(sizeof(struct {s}) == {d}, \"{s} size\");\n",
+        "_FFIZZ_STATIC_ASSERT(sizeof(struct {s}) == {d}, \"{s} size\");\n",
         .{ record.name, storage_bits / 8, record.name },
     );
     try w.print(
-        "_Static_assert(_Alignof(struct {s}) == {d}, \"{s} alignment\");\n\n",
+        "_FFIZZ_STATIC_ASSERT(_FFIZZ_ALIGNOF(struct {s}) == {d}, \"{s} alignment\");\n\n",
         .{ record.name, storage_bits / 8, record.name },
     );
 }
@@ -561,9 +611,9 @@ fn isCppKeyword(name: []const u8) bool {
 
 fn writeEnum(w: *std.Io.Writer, enumeration: ir.Enumeration) !void {
     try enumeration.docs.write(w, "");
-    try w.print("enum {s} : ", .{enumeration.name});
+    try w.print("_FFIZZ_ENUM_BEGIN({s}, ", .{enumeration.name});
     try writeCType(w, enumeration.backing);
-    try w.writeAll(" {\n");
+    try w.writeAll(") {\n");
     for (enumeration.variants) |variant| {
         try variant.docs.write(w, "    ");
         if (enumeration.c_macro.len == 0) {
@@ -726,7 +776,10 @@ test "emits C" {
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef struct point") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "const uint8_t *name;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "uint16_t arr[4];") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c, "typedef enum color") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "_FFIZZ_ENUM_FWD(color, int);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "_FFIZZ_ENUM_BEGIN(color, int) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "#undef _FFIZZ_ENUM_FWD") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "#undef _FFIZZ_STATIC_ASSERT") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef union value") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "typedef struct Handle Handle;") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "void (*Callback)(int);") != null);
@@ -801,7 +854,7 @@ test "orders C definitions by dependency" {
 
     const inner_at = std.mem.indexOf(u8, c, "struct inner {").?;
     const outer_at = std.mem.indexOf(u8, c, "struct outer {").?;
-    const tag_at = std.mem.indexOf(u8, c, "enum tag : uint8_t {").?;
+    const tag_at = std.mem.indexOf(u8, c, "_FFIZZ_ENUM_BEGIN(tag, uint8_t) {").?;
     try std.testing.expect(inner_at < outer_at);
     try std.testing.expect(tag_at < outer_at);
 }
